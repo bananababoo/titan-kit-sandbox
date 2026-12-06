@@ -2075,9 +2075,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         diff_stats = parse_unified_diff(patch_path.read_text(encoding="utf-8", errors="replace"))
     elif args.files is None:
-        base_ref = args.base or os.environ.get("GITHUB_BASE_REF", "").strip()
+        raw_cli_base = (args.base or "").strip()
+        raw_env_base = os.environ.get("GITHUB_BASE_REF", "").strip()
+        explicit_base = bool(raw_cli_base or raw_env_base)
+        base_ref = raw_cli_base or raw_env_base
         if base_ref:
-            if not args.base and not base_ref.startswith("origin/"):
+            if not raw_cli_base and not base_ref.startswith("origin/"):
                 base_ref = f"origin/{base_ref}"
         else:
             base_ref = "HEAD"
@@ -2085,7 +2088,10 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 diff_text = _collect_git_diff_text(base_ref, repo_root)
                 diff_stats = parse_unified_diff(diff_text)
-            except RuntimeError:
+            except RuntimeError as exc:
+                if explicit_base:
+                    print(f"ERROR [GIT-DIFF]: {exc}", file=sys.stderr)
+                    return 2
                 diff_stats = []
         else:
             diff_stats = []

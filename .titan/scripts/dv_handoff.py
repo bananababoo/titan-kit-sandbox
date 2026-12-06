@@ -31,7 +31,12 @@ _DV_META_RE = re.compile(r"<!--\s*titan-dv-meta:\s*(\{.*?\})\s*-->", re.DOTALL)
 _DV_ID_RE = re.compile(r"\b(DV-\d{4})\b", re.IGNORECASE)
 _ADR_ID_RE = re.compile(r"\b(ADR-\d{4})\b", re.IGNORECASE)
 _CLOSES_ISSUE_RE = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b",
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*"
+    r"(?:"
+    r"#(\d+)\b"
+    r"|https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)(?![A-Za-z0-9_])"
+    r"|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b"
+    r")",
     re.IGNORECASE,
 )
 _ADR_FILENAME_RE = re.compile(r"^ADR-(\d{4})(?:-[A-Za-z0-9_.-]+)?\.md$")
@@ -694,6 +699,25 @@ def _lookup_rtl_author_in_dv_dirs(dv_dirs: Sequence[Path], dv_id: str) -> tuple[
     return False, ""
 
 
+def _extract_closed_issue_numbers(text: str, repo_slug: str | None = None) -> list[int]:
+    norm_slug = (repo_slug or "").strip().strip("/").lower()
+    closed_nums: list[int] = []
+    seen: set[int] = set()
+    for match in _CLOSES_ISSUE_RE.finditer(text):
+        local_num, url_slug, url_num, ref_slug, ref_num = match.groups()
+        target_slug = url_slug or ref_slug
+        if target_slug and norm_slug and target_slug.strip().lower() != norm_slug:
+            continue
+        raw_num = local_num or url_num or ref_num
+        if not raw_num:
+            continue
+        num = int(raw_num)
+        if num not in seen:
+            seen.add(num)
+            closed_nums.append(num)
+    return closed_nums
+
+
 def verify_two_key_rule(
     *,
     dv_pr_author: str,
@@ -717,13 +741,7 @@ def verify_two_key_rule(
             seen_dv.add(tok)
             dv_tokens.append(tok)
 
-    closed_issue_nums: list[int] = []
-    seen_nums: set[int] = set()
-    for match in _CLOSES_ISSUE_RE.finditer(combined_pr_text):
-        num = int(match.group(1))
-        if num not in seen_nums:
-            seen_nums.add(num)
-            closed_issue_nums.append(num)
+    closed_issue_nums = _extract_closed_issue_numbers(combined_pr_text, repo_slug=repo_slug)
 
     if dv_packet_path is None and not dv_tokens and not closed_issue_nums:
         return True, "PASS [NO-DV-ISSUE]: PR does not reference or close any DV-XXXX verification packet."
@@ -770,24 +788,22 @@ def verify_two_key_rule(
         if not found and not offline and token and repo_slug:
             owner, repo_name = repo_slug.split("/", 1)
             try:
-                open_and_closed = socratic_review._github_api_request(
-                    "GET",
+                open_and_closed = socratic_review._github_get_paginated_list(
                     f"/repos/{owner}/{repo_name}/issues?state=all&per_page=100",
                     token,
                 )
-                if isinstance(open_and_closed, list):
-                    for item in open_and_closed:
-                        if not isinstance(item, dict) or item.get("pull_request") is not None:
-                            continue
-                        title_str = str(item.get("title") or "")
-                        body_str = str(item.get("body") or "")
-                        meta = extract_dv_meta_from_issue_body(body_str)
-                        if (meta and str(meta.get("dv_id") or "").upper() == dv_id) or (
-                            dv_id in title_str.upper()
-                        ):
-                            found = True
-                            rtl_author = str((meta or {}).get("rtl_author") or "").strip()
-                            break
+                for item in open_and_closed:
+                    if not isinstance(item, dict) or item.get("pull_request") is not None:
+                        continue
+                    title_str = str(item.get("title") or "")
+                    body_str = str(item.get("body") or "")
+                    meta = extract_dv_meta_from_issue_body(body_str)
+                    if (meta and str(meta.get("dv_id") or "").upper() == dv_id) or (
+                        dv_id in title_str.upper()
+                    ):
+                        found = True
+                        rtl_author = str((meta or {}).get("rtl_author") or "").strip()
+                        break
             except RuntimeError as exc:
                 return False, f"ERROR [GITHUB-API]: {exc}"
 
@@ -884,6 +900,20 @@ def _github_graphql(query: str, variables: dict[str, Any], token: str) -> dict[s
     return resp.get("data") or {}
 
 
+def _is_projects_v2_permission_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(
+        marker in low
+        for marker in (
+            "insufficient_scopes",
+            "forbidden",
+            "resource not accessible",
+            "not been granted the required scopes",
+            "failed (403)",
+        )
+    )
+
+
 def _sync_item_to_project_column(
     repo_slug: str,
     board_title: str,
@@ -895,6 +925,21 @@ def _sync_item_to_project_column(
     lookup_query = """
     query($owner: String!, $name: String!) {
       repository(owner: $owner, name: $name) {
+        projectsV2(first: 50) {
+          nodes {
+            id
+            title
+            fields(first: 30) {
+              nodes {
+                ... on ProjectV2SingleSelectField {
+                  id
+                  name
+                  options { id name }
+                }
+              }
+            }
+          }
+        }
         owner {
           ... on Organization {
             projectsV2(first: 50) {
@@ -934,64 +979,82 @@ def _sync_item_to_project_column(
       }
     }
     """
-    data = _github_graphql(lookup_query, {"owner": owner, "name": repo_name}, token)
-    projects = (((data.get("repository") or {}).get("owner") or {}).get("projectsV2") or {}).get("nodes") or []
-    project = next((p for p in projects if isinstance(p, dict) and p.get("title") == board_title), None)
-    if not project or not project.get("id"):
-        return False
+    try:
+        data = _github_graphql(lookup_query, {"owner": owner, "name": repo_name}, token)
+        repo_node = data.get("repository") or {}
+        repo_projects = ((repo_node.get("projectsV2") or {}).get("nodes")) or []
+        owner_projects = (((repo_node.get("owner") or {}).get("projectsV2") or {}).get("nodes")) or []
+        project = next(
+            (
+                p
+                for p in (*repo_projects, *owner_projects)
+                if isinstance(p, dict) and p.get("title") == board_title
+            ),
+            None,
+        )
+        if not project or not project.get("id"):
+            return False
 
-    project_id = project["id"]
-    fields = ((project.get("fields") or {}).get("nodes")) or []
-    status_field = next((f for f in fields if isinstance(f, dict) and f.get("name") == "Status"), None)
-    if not status_field or not status_field.get("id"):
-        return False
+        project_id = project["id"]
+        fields = ((project.get("fields") or {}).get("nodes")) or []
+        status_field = next((f for f in fields if isinstance(f, dict) and f.get("name") == "Status"), None)
+        if not status_field or not status_field.get("id"):
+            return False
 
-    options = status_field.get("options") or []
-    target_opt = next((o for o in options if isinstance(o, dict) and o.get("name") == target_column), None)
-    if not target_opt or not target_opt.get("id"):
-        return False
+        options = status_field.get("options") or []
+        target_opt = next((o for o in options if isinstance(o, dict) and o.get("name") == target_column), None)
+        if not target_opt or not target_opt.get("id"):
+            return False
 
-    add_mutation = """
-    mutation($projectId: ID!, $contentId: ID!) {
-      addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {
-        item { id }
-      }
-    }
-    """
-    added = _github_graphql(
-        add_mutation,
-        {"projectId": project_id, "contentId": content_node_id},
-        token,
-    )
-    item_id = ((added.get("addProjectV2ItemById") or {}).get("item") or {}).get("id")
-    if not item_id:
-        return False
-
-    set_status_mutation = """
-    mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
-      updateProjectV2ItemFieldValue(
-        input: {
-          projectId: $projectId,
-          itemId: $itemId,
-          fieldId: $fieldId,
-          value: { singleSelectOptionId: $optionId }
+        add_mutation = """
+        mutation($projectId: ID!, $contentId: ID!) {
+          addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {
+            item { id }
+          }
         }
-      ) {
-        projectV2Item { id }
-      }
-    }
-    """
-    _github_graphql(
-        set_status_mutation,
-        {
-            "projectId": project_id,
-            "itemId": item_id,
-            "fieldId": status_field["id"],
-            "optionId": target_opt["id"],
-        },
-        token,
-    )
-    return True
+        """
+        added = _github_graphql(
+            add_mutation,
+            {"projectId": project_id, "contentId": content_node_id},
+            token,
+        )
+        item_id = ((added.get("addProjectV2ItemById") or {}).get("item") or {}).get("id")
+        if not item_id:
+            return False
+
+        set_status_mutation = """
+        mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+          updateProjectV2ItemFieldValue(
+            input: {
+              projectId: $projectId,
+              itemId: $itemId,
+              fieldId: $fieldId,
+              value: { singleSelectOptionId: $optionId }
+            }
+          ) {
+            projectV2Item { id }
+          }
+        }
+        """
+        _github_graphql(
+            set_status_mutation,
+            {
+                "projectId": project_id,
+                "itemId": item_id,
+                "fieldId": status_field["id"],
+                "optionId": target_opt["id"],
+            },
+            token,
+        )
+        return True
+    except RuntimeError as exc:
+        if _is_projects_v2_permission_error(exc):
+            print(
+                "WARNING [PROJECT-SYNC]: Skipping Projects v2 board sync (token lacks Projects v2 permission).",
+                file=sys.stderr,
+            )
+            return False
+        raise
 
 
 def create_or_reconcile_live_dv_issue(
@@ -1001,23 +1064,21 @@ def create_or_reconcile_live_dv_issue(
     token: str,
 ) -> int:
     owner, repo_name = repo_slug.split("/", 1)
-    existing_issues = socratic_review._github_api_request(
-        "GET",
+    existing_issues = socratic_review._github_get_paginated_list(
         f"/repos/{owner}/{repo_name}/issues?state=all&per_page=100",
         token,
     )
     matched_issue: dict[str, Any] | None = None
-    if isinstance(existing_issues, list):
-        for item in existing_issues:
-            if not isinstance(item, dict) or item.get("pull_request") is not None:
-                continue
-            meta = extract_dv_meta_from_issue_body(str(item.get("body") or ""))
-            if meta and (
-                str(meta.get("dv_id") or "").upper() == handoff.dv_id
-                or str(meta.get("source_pr") or "") == str(handoff.dv_packet["source_pr"])
-            ):
-                matched_issue = item
-                break
+    for item in existing_issues:
+        if not isinstance(item, dict) or item.get("pull_request") is not None:
+            continue
+        meta = extract_dv_meta_from_issue_body(str(item.get("body") or ""))
+        if meta and (
+            str(meta.get("dv_id") or "").upper() == handoff.dv_id
+            or str(meta.get("source_pr") or "") == str(handoff.dv_packet["source_pr"])
+        ):
+            matched_issue = item
+            break
 
     if matched_issue is None:
         created = socratic_review._github_api_request(
@@ -1458,6 +1519,29 @@ def _run_compile_mode(
     )
     source_pr = socratic_review._coerce_pr_identifier(raw_pr_num)
 
+    if (
+        not offline
+        and token
+        and repo_slug
+        and pr_file_path is None
+        and isinstance(source_pr, int)
+        and source_pr > 0
+        and "title" not in pr_bundle
+        and (args.pr_title is None or args.pr_body is None or args.rtl_author is None)
+    ):
+        owner, repo_name = repo_slug.split("/", 1)
+        try:
+            fetched_pr = socratic_review._github_api_request(
+                "GET",
+                f"/repos/{owner}/{repo_name}/pulls/{source_pr}",
+                token,
+            )
+            if isinstance(fetched_pr, dict):
+                pr_bundle = {**pr_bundle, **fetched_pr}
+        except RuntimeError as exc:
+            print(f"ERROR [GITHUB-API]: {exc}", file=sys.stderr)
+            return 1
+
     bundle_user = pr_bundle.get("user") if isinstance(pr_bundle.get("user"), dict) else {}
     rtl_author = str(
         args.rtl_author
@@ -1526,13 +1610,11 @@ def _run_compile_mode(
     elif not offline and token and repo_slug and isinstance(source_pr, int) and source_pr > 0:
         owner, repo_name = repo_slug.split("/", 1)
         try:
-            fetched_comments = socratic_review._github_api_request(
-                "GET",
+            fetched_comments = socratic_review._github_get_paginated_list(
                 f"/repos/{owner}/{repo_name}/issues/{source_pr}/comments?per_page=100",
                 token,
             )
-            if isinstance(fetched_comments, list):
-                raw_comments.extend(fetched_comments)
+            raw_comments.extend(fetched_comments)
         except RuntimeError:
             pass
 

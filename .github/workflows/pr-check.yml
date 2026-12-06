@@ -56,14 +56,14 @@ jobs:
               echo "${DELIM}"
             } >> "${GITHUB_OUTPUT}"
           else
-            PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
-            python3 - "${PR_JSON}" <<'PY' >> "${GITHUB_OUTPUT}"
+            gh api "repos/${REPO}/pulls/${PR_NUMBER}" > /tmp/pr_meta.json
+            python3 - <<'PY' >> "${GITHUB_OUTPUT}"
           import json
           import os
-          import sys
           import uuid
 
-          pr = json.loads(sys.argv[1])
+          with open("/tmp/pr_meta.json", encoding="utf-8") as fh:
+              pr = json.load(fh)
           repo = os.environ["REPO"]
           head_repo_obj = (pr.get("head") or {}).get("repo") or {}
           head_repo = head_repo_obj.get("full_name") or ""
@@ -93,7 +93,8 @@ jobs:
         env:
           BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
         run: |
-          git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || git fetch origin "${BASE_REF}"
+          git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || \
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           rm -rf .titan/scripts .titan/requirements.txt
           git checkout "origin/${BASE_REF}" -- .titan/scripts .titan/requirements.txt
           git checkout "origin/${BASE_REF}" -- .titan/config.json 2>/dev/null || true
@@ -110,6 +111,9 @@ jobs:
           CREATED_AT: ${{ steps.pr_meta.outputs.created_at }}
           PR_TITLE: ${{ steps.pr_meta.outputs.pr_title }}
         run: |
+          set -euo pipefail
+          git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || \
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           python3 .titan/scripts/lint_gate.py \
             --require-eda \
             --base "origin/${BASE_REF}" \
@@ -147,14 +151,14 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
           set -euo pipefail
-          PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
-          python3 - "${PR_JSON}" <<'PY' >> "${GITHUB_OUTPUT}"
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}" > /tmp/pr_meta.json
+          python3 - <<'PY' >> "${GITHUB_OUTPUT}"
           import json
           import os
-          import sys
           import uuid
 
-          pr = json.loads(sys.argv[1])
+          with open("/tmp/pr_meta.json", encoding="utf-8") as fh:
+              pr = json.load(fh)
           repo = os.environ["REPO"]
           head_repo_obj = (pr.get("head") or {}).get("repo") or {}
           head_repo = head_repo_obj.get("full_name") or ""
@@ -202,7 +206,8 @@ jobs:
         env:
           BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
         run: |
-          git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || git fetch origin "${BASE_REF}"
+          git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || \
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           rm -rf .titan/scripts .titan/requirements.txt
           git checkout "origin/${BASE_REF}" -- .titan/scripts .titan/requirements.txt
           git checkout "origin/${BASE_REF}" -- .titan/config.json 2>/dev/null || true
@@ -235,8 +240,16 @@ jobs:
           PR_BODY: ${{ steps.pr_meta.outputs.pr_body }}
         run: |
           set -uo pipefail
-          git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || git fetch origin "${BASE_REF}" || true
-          git diff "origin/${BASE_REF}...HEAD" > /tmp/pr_changes.diff
+          if ! git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+            if ! git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"; then
+              echo "ERROR: Failed to fetch base branch origin/${BASE_REF}." >&2
+              exit 1
+            fi
+          fi
+          if ! git diff "origin/${BASE_REF}...HEAD" > /tmp/pr_changes.diff; then
+            echo "ERROR: Failed to compute git diff against origin/${BASE_REF}." >&2
+            exit 1
+          fi
 
           python3 .titan/scripts/socratic_review.py \
             --repo "${REPO}" \

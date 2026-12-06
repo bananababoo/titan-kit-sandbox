@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
   pages: write
   id-token: write
 
@@ -27,9 +29,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -67,11 +66,18 @@ jobs:
           fi
           npm run build
 
+      - name: Configure GitHub Pages
+        id: pages_cfg
+        continue-on-error: true
+        uses: actions/configure-pages@v5
+
       - name: Upload Pages artifact
+        if: steps.pages_cfg.outcome == 'success'
         uses: actions/upload-pages-artifact@v3
         with:
           path: .titan/web/dist
 
       - name: Deploy to GitHub Pages
         id: deployment
+        if: steps.pages_cfg.outcome == 'success'
         uses: actions/deploy-pages@v4

@@ -186,6 +186,45 @@ def _github_get_json(path: str, token: str, api_base: str = "https://api.github.
         raise RuntimeError(f"GitHub API GET {path} failed ({exc.code}): {body}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"GitHub API GET {path} connection error: {exc.reason}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"GitHub API GET {path} returned invalid JSON") from exc
+
+
+def _github_get_paginated_json(
+    path: str,
+    token: str,
+    *,
+    max_pages: int = 10,
+) -> list[Any]:
+    batch = _github_get_json(path, token)
+    if not isinstance(batch, list):
+        return []
+    results: list[Any] = list(batch)
+    page = 1
+    while isinstance(batch, list) and len(batch) == 100 and page < max_pages:
+        page += 1
+        paged_path = f"{path}&page={page}" if "?" in path else f"{path}?per_page=100&page={page}"
+        batch = _github_get_json(paged_path, token)
+        if isinstance(batch, list):
+            results.extend(batch)
+    return results
+
+
+def _is_pr_approved_from_reviews(reviews: Any) -> bool:
+    if not isinstance(reviews, list):
+        return False
+    decisive: dict[str, str] = {}
+    for idx, rev in enumerate(reviews):
+        if not isinstance(rev, dict):
+            continue
+        rev_state = str(rev.get("state") or "").strip().upper()
+        if rev_state not in {"APPROVED", "CHANGES_REQUESTED"}:
+            continue
+        user_obj = rev.get("user") if isinstance(rev.get("user"), dict) else {}
+        reviewer = str(user_obj.get("login") or rev.get("author") or f"reviewer-{idx}").strip().lower()
+        if reviewer:
+            decisive[reviewer] = rev_state
+    return bool(decisive) and ("APPROVED" in decisive.values()) and ("CHANGES_REQUESTED" not in decisive.values())
 
 
 def parse_yaml_frontmatter(markdown_text: str) -> tuple[dict[str, Any], str]:
@@ -593,6 +632,15 @@ def _parse_repo_issue(raw: dict[str, Any], config: common.TitanConfig) -> RepoIs
     verified_by = str(raw_verified_by).strip() if isinstance(raw_verified_by, str) and raw_verified_by.strip() else None
 
     state = str(raw.get("state") or ("closed" if verified_by else "open")).strip().lower()
+    if (
+        verified_by is None
+        and state == "closed"
+        and "dv-verified" in {lbl.lower() for lbl in labels}
+    ):
+        closed_by_obj = raw.get("closed_by") if isinstance(raw.get("closed_by"), dict) else {}
+        closer_login = str(closed_by_obj.get("login") or "").strip()
+        if closer_login and closer_login.lstrip("@").lower() != rtl_author.lstrip("@").lower():
+            verified_by = closer_login
     explicit_sub = str(raw.get("subsystem") or meta.get("subsystem") or "").strip() or None
     subsystem = match_subsystem(
         config,
@@ -635,7 +683,11 @@ def _parse_repo_pr(raw: dict[str, Any], config: common.TitanConfig) -> RepoPRSta
     labels = _extract_labels_tuple(raw.get("labels"))
 
     files: list[str] = []
-    raw_files = raw.get("files") or raw.get("changed_files") or []
+    raw_files = (
+        raw.get("files")
+        if isinstance(raw.get("files"), list)
+        else (raw.get("changed_files") if isinstance(raw.get("changed_files"), list) else [])
+    )
     if isinstance(raw_files, list):
         for f_entry in raw_files:
             if isinstance(f_entry, str) and f_entry.strip():
@@ -774,29 +826,59 @@ def load_repo_state(
         resolved_slug = common.resolve_repo_slug(repo_slug, repo_root=repo_root)
         if token and resolved_slug:
             owner, repo_name = resolved_slug.split("/", 1)
-            br_resp = _github_get_json(f"/repos/{owner}/{repo_name}/branches?per_page=100", token)
-            if isinstance(br_resp, list):
-                for raw_b in br_resp:
-                    if isinstance(raw_b, dict):
-                        parsed_b = _parse_repo_branch(raw_b, config)
-                        if parsed_b is not None:
-                            branches.append(parsed_b)
+            br_resp = _github_get_paginated_json(f"/repos/{owner}/{repo_name}/branches?per_page=100", token)
+            for raw_b in br_resp:
+                if isinstance(raw_b, dict):
+                    parsed_b = _parse_repo_branch(raw_b, config)
+                    if parsed_b is not None:
+                        branches.append(parsed_b)
 
-            pr_resp = _github_get_json(f"/repos/{owner}/{repo_name}/pulls?state=all&per_page=100", token)
-            if isinstance(pr_resp, list):
-                for raw_p in pr_resp:
-                    if isinstance(raw_p, dict):
-                        prs.append(_parse_repo_pr(raw_p, config))
+            pr_resp = _github_get_paginated_json(f"/repos/{owner}/{repo_name}/pulls?state=all&per_page=100", token)
+            for raw_p in pr_resp:
+                if not isinstance(raw_p, dict):
+                    continue
+                enriched_p = dict(raw_p)
+                pr_num = enriched_p.get("number")
+                is_open_unmerged = (
+                    str(enriched_p.get("state") or "").strip().lower() == "open"
+                    and not enriched_p.get("merged_at")
+                    and not enriched_p.get("merged")
+                )
+                if (
+                    is_open_unmerged
+                    and isinstance(pr_num, int)
+                    and not isinstance(pr_num, bool)
+                ):
+                    if not isinstance(enriched_p.get("files"), list) and not isinstance(
+                        enriched_p.get("changed_files"), list
+                    ):
+                        files_resp = _github_get_paginated_json(
+                            f"/repos/{owner}/{repo_name}/pulls/{pr_num}/files?per_page=100",
+                            token,
+                        )
+                        enriched_p["files"] = files_resp
+                    if (
+                        not bool(enriched_p.get("draft", False))
+                        and "waiting_on_review" not in enriched_p
+                        and "approved" not in enriched_p
+                        and "review_decision" not in enriched_p
+                        and "review_state" not in enriched_p
+                    ):
+                        reviews_resp = _github_get_paginated_json(
+                            f"/repos/{owner}/{repo_name}/pulls/{pr_num}/reviews?per_page=100",
+                            token,
+                        )
+                        enriched_p["approved"] = _is_pr_approved_from_reviews(reviews_resp)
+                prs.append(_parse_repo_pr(enriched_p, config))
 
-            iss_resp = _github_get_json(f"/repos/{owner}/{repo_name}/issues?state=all&per_page=100", token)
-            if isinstance(iss_resp, list):
-                for raw_i in iss_resp:
-                    if isinstance(raw_i, dict):
-                        parsed_i = _parse_repo_issue(raw_i, config)
-                        if parsed_i is not None:
-                            issues.append(parsed_i)
-                            if parsed_i.dv_id:
-                                seen_dv_ids.add(parsed_i.dv_id)
+            iss_resp = _github_get_paginated_json(f"/repos/{owner}/{repo_name}/issues?state=all&per_page=100", token)
+            for raw_i in iss_resp:
+                if isinstance(raw_i, dict):
+                    parsed_i = _parse_repo_issue(raw_i, config)
+                    if parsed_i is not None:
+                        issues.append(parsed_i)
+                        if parsed_i.dv_id:
+                            seen_dv_ids.add(parsed_i.dv_id)
 
     local_dv_dir = repo_root / ".titan" / "dv"
     if local_dv_dir.is_dir():

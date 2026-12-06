@@ -862,6 +862,33 @@ def _github_api_request(
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"GitHub API {method} {path} failed ({exc.code}): {err_body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"GitHub API {method} {path} connection error: {exc.reason}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"GitHub API {method} {path} returned invalid JSON") from exc
+
+
+def _github_get_paginated_list(
+    path: str,
+    token: str,
+    *,
+    max_pages: int = 10,
+) -> list[Any]:
+    batch = _github_api_request("GET", path, token)
+    if not isinstance(batch, list):
+        return []
+    results: list[Any] = list(batch)
+    page = 2
+    while isinstance(batch, list) and len(batch) == 100 and page <= max_pages:
+        if "?" in path:
+            paged_path = f"{path}&page={page}"
+        else:
+            paged_path = f"{path}?per_page=100&page={page}"
+        batch = _github_api_request("GET", paged_path, token)
+        if isinstance(batch, list):
+            results.extend(batch)
+        page += 1
+    return results
 
 
 def post_socratic_comment_idempotent(
@@ -1032,10 +1059,16 @@ def main(argv: list[str] | None = None) -> int:
         if event_path_env and Path(event_path_env).is_file():
             try:
                 ev = json.loads(Path(event_path_env).read_text(encoding="utf-8"))
-                if isinstance(ev, dict) and isinstance(ev.get("pull_request"), dict):
-                    pr_bundle = ev["pull_request"]
+                if isinstance(ev, dict):
+                    if isinstance(ev.get("pull_request"), dict):
+                        pr_bundle = ev["pull_request"]
+                    elif isinstance(ev.get("issue"), dict) and isinstance(ev["issue"].get("pull_request"), dict):
+                        pr_bundle = {"number": ev["issue"].get("number", 0)}
             except json.JSONDecodeError:
                 pass
+
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    repo_slug = common.resolve_repo_slug(args.repo, repo_root=repo_root)
 
     raw_pr_num = (
         args.pr_number
@@ -1043,6 +1076,38 @@ def main(argv: list[str] | None = None) -> int:
         else pr_bundle.get("number", pr_bundle.get("pr_number", 0))
     )
     pr_number = _coerce_pr_identifier(raw_pr_num)
+
+    if (
+        not offline
+        and token
+        and repo_slug
+        and pr_file_path is None
+        and isinstance(pr_number, int)
+        and pr_number > 0
+        and "head" not in pr_bundle
+        and any(
+            opt is None
+            for opt in (
+                args.pr_title,
+                args.pr_body,
+                args.branch,
+                args.author,
+                args.branch_created_at,
+            )
+        )
+    ):
+        owner, repo_name = repo_slug.split("/", 1)
+        try:
+            fetched_pr = _github_api_request(
+                "GET",
+                f"/repos/{owner}/{repo_name}/pulls/{pr_number}",
+                token,
+            )
+            if isinstance(fetched_pr, dict):
+                pr_bundle = {**pr_bundle, **fetched_pr}
+        except RuntimeError as exc:
+            print(f"ERROR [GITHUB-API]: {exc}", file=sys.stderr)
+            return 1
 
     bundle_user = pr_bundle.get("user") if isinstance(pr_bundle.get("user"), dict) else {}
     pr_author = str(
@@ -1087,9 +1152,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR [INVALID-ARGS]: Invalid creation timestamp: {exc}.", file=sys.stderr)
             return 2
 
-    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
-    repo_slug = common.resolve_repo_slug(args.repo, repo_root=repo_root)
-
     raw_comments: list[Any] = []
     bundle_comments = pr_bundle.get("comments")
     if isinstance(bundle_comments, list):
@@ -1097,13 +1159,11 @@ def main(argv: list[str] | None = None) -> int:
     elif not offline and token and repo_slug and isinstance(pr_number, int) and pr_number > 0:
         owner, repo_name = repo_slug.split("/", 1)
         try:
-            fetched_comments = _github_api_request(
-                "GET",
+            fetched_comments = _github_get_paginated_list(
                 f"/repos/{owner}/{repo_name}/issues/{pr_number}/comments?per_page=100",
                 token,
             )
-            if isinstance(fetched_comments, list):
-                raw_comments.extend(fetched_comments)
+            raw_comments.extend(fetched_comments)
         except RuntimeError as exc:
             print(f"ERROR [GITHUB-API]: {exc}", file=sys.stderr)
             return 1

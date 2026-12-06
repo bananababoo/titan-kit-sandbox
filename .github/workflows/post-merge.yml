@@ -7,7 +7,7 @@ on:
 permissions:
   contents: write
   issues: write
-  pull-requests: read
+  pull-requests: write
 
 jobs:
   compile-adr-and-dv-handoff:
@@ -72,6 +72,17 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add "${ADRS_DIR}"
             git commit -m "docs(adr): record architectural decision for PR #${PR_NUMBER}"
-            git pull --rebase origin "${DEFAULT_BRANCH}"
-            git push origin "HEAD:${DEFAULT_BRANCH}"
+            if git pull --rebase origin "${DEFAULT_BRANCH}" && git push origin "HEAD:${DEFAULT_BRANCH}"; then
+              echo "Pushed compiled ADR directly to ${DEFAULT_BRANCH}."
+            else
+              ADR_BRANCH="docs/adr-pr-${PR_NUMBER}"
+              git push --force origin "HEAD:refs/heads/${ADR_BRANCH}"
+              if ! gh pr create \
+                --base "${DEFAULT_BRANCH}" \
+                --head "${ADR_BRANCH}" \
+                --title "docs(adr): record architectural decision for PR #${PR_NUMBER}" \
+                --body "Automated post-merge ADR compilation for PR #${PR_NUMBER}."; then
+                echo "::warning::Direct push to protected branch '${DEFAULT_BRANCH}' was rejected and automated pull request creation is not enabled; pushed ADR commit to branch '${ADR_BRANCH}'."
+              fi
+            fi
           fi

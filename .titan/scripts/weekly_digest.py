@@ -14,6 +14,7 @@ import subprocess
 import sys
 from typing import Any, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 
 if __package__:
@@ -85,6 +86,45 @@ def _github_get_json(path: str, token: str, api_base: str = "https://api.github.
         raise RuntimeError(f"GitHub API GET {path} failed ({exc.code}): {body}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"GitHub API GET {path} connection error: {exc.reason}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"GitHub API GET {path} returned invalid JSON") from exc
+
+
+def _github_get_paginated_json(
+    path: str,
+    token: str,
+    *,
+    max_pages: int = 10,
+) -> list[Any]:
+    batch = _github_get_json(path, token)
+    if not isinstance(batch, list):
+        return []
+    results: list[Any] = list(batch)
+    page = 1
+    while isinstance(batch, list) and len(batch) == 100 and page < max_pages:
+        page += 1
+        paged_path = f"{path}&page={page}" if "?" in path else f"{path}?per_page=100&page={page}"
+        batch = _github_get_json(paged_path, token)
+        if isinstance(batch, list):
+            results.extend(batch)
+    return results
+
+
+def _is_pr_approved_from_reviews(reviews: Any) -> bool:
+    if not isinstance(reviews, list):
+        return False
+    decisive: dict[str, str] = {}
+    for idx, rev in enumerate(reviews):
+        if not isinstance(rev, dict):
+            continue
+        rev_state = str(rev.get("state") or "").strip().upper()
+        if rev_state not in {"APPROVED", "CHANGES_REQUESTED"}:
+            continue
+        user_obj = rev.get("user") if isinstance(rev.get("user"), dict) else {}
+        reviewer = str(user_obj.get("login") or rev.get("author") or f"reviewer-{idx}").strip().lower()
+        if reviewer:
+            decisive[reviewer] = rev_state
+    return bool(decisive) and ("APPROVED" in decisive.values()) and ("CHANGES_REQUESTED" not in decisive.values())
 
 
 def _extract_labels(raw_labels: Any) -> list[str]:
@@ -419,39 +459,60 @@ def load_digest_inputs(
         resolved_slug = common.resolve_repo_slug(repo_slug, repo_root=repo_root)
         if token and resolved_slug:
             owner, repo_name = resolved_slug.split("/", 1)
-            branches_resp = _github_get_json(f"/repos/{owner}/{repo_name}/branches?per_page=100", token)
-            if isinstance(branches_resp, list):
-                for br in branches_resp:
-                    if not isinstance(br, dict):
-                        continue
-                    br_name = str(br.get("name") or "")
-                    if not br_name.startswith("exp/"):
-                        continue
-                    commit_sha = (
-                        br.get("commit", {}).get("sha")
-                        if isinstance(br.get("commit"), dict)
-                        else None
+            branches_resp = _github_get_paginated_json(f"/repos/{owner}/{repo_name}/branches?per_page=100", token)
+            for br in branches_resp:
+                if not isinstance(br, dict):
+                    continue
+                br_name = str(br.get("name") or "")
+                if not br_name.startswith("exp/"):
+                    continue
+                commit_sha = (
+                    br.get("commit", {}).get("sha")
+                    if isinstance(br.get("commit"), dict)
+                    else None
+                )
+                created_iso = ""
+                if isinstance(commit_sha, str) and commit_sha:
+                    encoded_sha = urllib.parse.quote(commit_sha, safe="")
+                    commit_resp = _github_get_json(
+                        f"/repos/{owner}/{repo_name}/commits/{encoded_sha}",
+                        token,
                     )
-                    created_iso = ""
-                    if isinstance(commit_sha, str) and commit_sha:
-                        commit_resp = _github_get_json(
-                            f"/repos/{owner}/{repo_name}/commits/{commit_sha}",
-                            token,
-                        )
-                        if isinstance(commit_resp, dict):
-                            br = {**br, "commit": commit_resp}
-                    raw_branches.append(br if not created_iso else {**br, "created_at": created_iso})
+                    if isinstance(commit_resp, dict):
+                        br = {**br, "commit": commit_resp}
+                raw_branches.append(br if not created_iso else {**br, "created_at": created_iso})
 
-            prs_resp = _github_get_json(f"/repos/{owner}/{repo_name}/pulls?state=open&per_page=100", token)
-            if isinstance(prs_resp, list):
-                raw_prs.extend(prs_resp)
+            prs_resp = _github_get_paginated_json(f"/repos/{owner}/{repo_name}/pulls?state=open&per_page=100", token)
+            for raw_pr in prs_resp:
+                if not isinstance(raw_pr, dict):
+                    continue
+                enriched_pr = dict(raw_pr)
+                pr_num = enriched_pr.get("number")
+                merged = bool(enriched_pr.get("merged") or enriched_pr.get("merged_at"))
+                pr_state = str(enriched_pr.get("state") or "open").strip().lower()
+                if (
+                    pr_state == "open"
+                    and not merged
+                    and not bool(enriched_pr.get("draft", False))
+                    and isinstance(pr_num, int)
+                    and not isinstance(pr_num, bool)
+                    and "waiting_on_review" not in enriched_pr
+                    and "approved" not in enriched_pr
+                    and "review_decision" not in enriched_pr
+                    and "review_state" not in enriched_pr
+                ):
+                    reviews_resp = _github_get_paginated_json(
+                        f"/repos/{owner}/{repo_name}/pulls/{pr_num}/reviews?per_page=100",
+                        token,
+                    )
+                    enriched_pr["approved"] = _is_pr_approved_from_reviews(reviews_resp)
+                raw_prs.append(enriched_pr)
 
-            issues_resp = _github_get_json(
+            issues_resp = _github_get_paginated_json(
                 f"/repos/{owner}/{repo_name}/issues?state=open&labels=needs-dv&per_page=100",
                 token,
             )
-            if isinstance(issues_resp, list):
-                raw_issues.extend(issues_resp)
+            raw_issues.extend(issues_resp)
         else:
             raw_branches.extend(_collect_local_git_exp_branches(repo_root))
             raw_issues.extend(_collect_local_dv_packets(repo_root))
