@@ -1,0 +1,33 @@
+name: Monday Engineering Digest
+
+on:
+  schedule:
+    - cron: "0 13 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  monday-digest:
+    name: monday-digest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run weekly digest
+        env:
+          GITHUB_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 .titan/scripts/weekly_digest.py --repo "${REPO}"

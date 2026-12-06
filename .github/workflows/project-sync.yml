@@ -1,0 +1,41 @@
+name: GitHub Projects v2 and DV Sync
+
+on:
+  issues:
+    types: [opened, assigned, labeled, closed, reopened]
+  pull_request:
+    types: [opened, reopened, closed]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  sync-project-board:
+    name: sync-project-board
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install toolkit Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r .titan/requirements.txt
+
+      - name: Reconcile Projects v2 Status columns and DV verification labels
+        env:
+          GITHUB_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 .titan/scripts/dv_handoff.py \
+            --sync-project \
+            --repo "${REPO}" \
+            --event-file "${GITHUB_EVENT_PATH}"

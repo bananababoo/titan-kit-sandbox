@@ -1,0 +1,296 @@
+name: PR Hardware Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+jobs:
+  lint-gate:
+    name: lint-gate
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request' ||
+      (
+        github.event.issue.pull_request != null &&
+        github.event.comment.user.type != 'Bot' &&
+        !contains(github.event.comment.body, '<!-- titan-socratic -->')
+      )
+    steps:
+      - name: Resolve pull request metadata
+        id: pr_meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          DIRECT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DIRECT_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          DIRECT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          DIRECT_HEAD_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          DIRECT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DIRECT_TITLE: ${{ github.event.pull_request.title }}
+          DIRECT_CREATED_AT: ${{ github.event.pull_request.created_at }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            SAME_REPO="false"
+            if [ "${DIRECT_HEAD_REPO}" = "${REPO}" ] && [ "${DIRECT_HEAD_FORK}" != "true" ]; then
+              SAME_REPO="true"
+            fi
+            DELIM="EOF_$(openssl rand -hex 16)"
+            {
+              echo "head_sha=${DIRECT_HEAD_SHA}"
+              echo "head_ref=${DIRECT_HEAD_REF}"
+              echo "base_ref=${DIRECT_BASE_REF}"
+              echo "same_repo=${SAME_REPO}"
+              echo "created_at=${DIRECT_CREATED_AT}"
+              echo "pr_title<<${DELIM}"
+              echo "${DIRECT_TITLE}"
+              echo "${DELIM}"
+            } >> "${GITHUB_OUTPUT}"
+          else
+            PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+            python3 - "${PR_JSON}" <<'PY' >> "${GITHUB_OUTPUT}"
+          import json
+          import os
+          import sys
+          import uuid
+
+          pr = json.loads(sys.argv[1])
+          repo = os.environ["REPO"]
+          head_repo_obj = (pr.get("head") or {}).get("repo") or {}
+          head_repo = head_repo_obj.get("full_name") or ""
+          head_is_fork = bool(head_repo_obj.get("fork", False))
+          same_repo = "true" if (head_repo == repo and not head_is_fork) else "false"
+          delim = f"EOF_{uuid.uuid4().hex}"
+
+          print(f"head_sha={pr['head']['sha']}")
+          print(f"head_ref={pr['head']['ref']}")
+          print(f"base_ref={pr['base']['ref']}")
+          print(f"same_repo={same_repo}")
+          print(f"created_at={pr.get('created_at', '')}")
+          print(f"pr_title<<{delim}")
+          print(pr.get("title") or "")
+          print(delim)
+          PY
+          fi
+
+      - name: Check out pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr_meta.outputs.head_sha }}
+          fetch-depth: 0
+
+      - name: Restore trusted toolkit files for fork pull requests
+        if: steps.pr_meta.outputs.same_repo != 'true'
+        env:
+          BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
+        run: |
+          git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || git fetch origin "${BASE_REF}"
+          rm -rf .titan/scripts .titan/requirements.txt
+          git checkout "origin/${BASE_REF}" -- .titan/scripts .titan/requirements.txt
+          git checkout "origin/${BASE_REF}" -- .titan/config.json 2>/dev/null || true
+
+      - name: Install Verilator and Yosys
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends verilator yosys
+
+      - name: Run deterministic RTL lint gate
+        env:
+          BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
+          HEAD_REF: ${{ steps.pr_meta.outputs.head_ref }}
+          CREATED_AT: ${{ steps.pr_meta.outputs.created_at }}
+          PR_TITLE: ${{ steps.pr_meta.outputs.pr_title }}
+        run: |
+          python3 .titan/scripts/lint_gate.py \
+            --require-eda \
+            --base "origin/${BASE_REF}" \
+            --branch "${HEAD_REF}" \
+            --branch-created-at "${CREATED_AT}" \
+            --pr-title "${PR_TITLE}"
+
+  socratic-and-dv-gate:
+    name: socratic-and-dv-gate
+    needs: [lint-gate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      statuses: write
+    if: >-
+      always() &&
+      (needs.lint-gate.result == 'success' || needs.lint-gate.result == 'failure') &&
+      (
+        github.event_name == 'pull_request' ||
+        (
+          github.event.issue.pull_request != null &&
+          github.event.comment.user.type != 'Bot' &&
+          !contains(github.event.comment.body, '<!-- titan-socratic -->')
+        )
+      )
+    steps:
+      - name: Resolve pull request context
+        id: pr_meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+          python3 - "${PR_JSON}" <<'PY' >> "${GITHUB_OUTPUT}"
+          import json
+          import os
+          import sys
+          import uuid
+
+          pr = json.loads(sys.argv[1])
+          repo = os.environ["REPO"]
+          head_repo_obj = (pr.get("head") or {}).get("repo") or {}
+          head_repo = head_repo_obj.get("full_name") or ""
+          head_is_fork = bool(head_repo_obj.get("fork", False))
+          head_ref = pr["head"]["ref"]
+          head_sha = pr["head"]["sha"]
+          same_repo = "true" if (head_repo == repo and not head_is_fork) else "false"
+          checkout_ref = head_ref if same_repo == "true" else head_sha
+          delim_title = f"EOF_{uuid.uuid4().hex}"
+          delim_body = f"EOF_{uuid.uuid4().hex}"
+
+          print(f"pr_number={pr['number']}")
+          print(f"head_sha={head_sha}")
+          print(f"head_ref={head_ref}")
+          print(f"base_ref={pr['base']['ref']}")
+          print(f"same_repo={same_repo}")
+          print(f"checkout_ref={checkout_ref}")
+          print(f"pr_author={(pr.get('user') or {}).get('login', '')}")
+          print(f"created_at={pr.get('created_at', '')}")
+          print(f"pr_title<<{delim_title}")
+          print(pr.get("title") or "")
+          print(delim_title)
+          print(f"pr_body<<{delim_body}")
+          print(pr.get("body") or "")
+          print(delim_body)
+          PY
+
+      - name: Check out pull request branch
+        if: steps.pr_meta.outputs.same_repo == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr_meta.outputs.checkout_ref }}
+          fetch-depth: 0
+          token: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Check out pull request head SHA
+        if: steps.pr_meta.outputs.same_repo != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr_meta.outputs.checkout_ref }}
+          fetch-depth: 0
+
+      - name: Restore trusted toolkit files for fork pull requests
+        if: steps.pr_meta.outputs.same_repo != 'true'
+        env:
+          BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
+        run: |
+          git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || git fetch origin "${BASE_REF}"
+          rm -rf .titan/scripts .titan/requirements.txt
+          git checkout "origin/${BASE_REF}" -- .titan/scripts .titan/requirements.txt
+          git checkout "origin/${BASE_REF}" -- .titan/config.json 2>/dev/null || true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install toolkit Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r .titan/requirements.txt
+
+      - name: Run Socratic gatekeeper and Two-Key DV verification
+        id: gate_exec
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LINT_RESULT: ${{ needs.lint-gate.result }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr_meta.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.pr_meta.outputs.head_sha }}
+          HEAD_REF: ${{ steps.pr_meta.outputs.head_ref }}
+          BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
+          SAME_REPO: ${{ steps.pr_meta.outputs.same_repo }}
+          PR_AUTHOR: ${{ steps.pr_meta.outputs.pr_author }}
+          CREATED_AT: ${{ steps.pr_meta.outputs.created_at }}
+          PR_TITLE: ${{ steps.pr_meta.outputs.pr_title }}
+          PR_BODY: ${{ steps.pr_meta.outputs.pr_body }}
+        run: |
+          set -uo pipefail
+          git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || git fetch origin "${BASE_REF}" || true
+          git diff "origin/${BASE_REF}...HEAD" > /tmp/pr_changes.diff
+
+          python3 .titan/scripts/socratic_review.py \
+            --repo "${REPO}" \
+            --diff-file /tmp/pr_changes.diff \
+            --pr-number "${PR_NUMBER}" \
+            --author "${PR_AUTHOR}" \
+            --branch "${HEAD_REF}" \
+            --branch-created-at "${CREATED_AT}" \
+            --pr-title "${PR_TITLE}" \
+            --pr-body "${PR_BODY}" \
+            --json-out /tmp/socratic_result.json \
+            --gate
+          SOCRATIC_RC=$?
+
+          DISMISSALS_PATH="$(python3 -c 'import json; cfg=json.load(open(".titan/config.json")); print(cfg.get("paths", {}).get("dismissals", ".titan/dismissals.jsonl"))')"
+          if [ "${SAME_REPO}" = "true" ] && [ -n "$(git status --porcelain -- "${DISMISSALS_PATH}")" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "${DISMISSALS_PATH}"
+            git commit -m "chore(workflow): record !dismiss override for PR #${PR_NUMBER}"
+            if git push origin "HEAD:${HEAD_REF}"; then
+              HEAD_SHA="$(git rev-parse HEAD)"
+              LINT_STATE="failure"
+              if [ "${LINT_RESULT}" = "success" ]; then
+                LINT_STATE="success"
+              fi
+              gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+                -f state="${LINT_STATE}" \
+                -f context="lint-gate" \
+                -f description="Propagated lint-gate result across !dismiss audit log commit" >/dev/null || true
+            fi
+          fi
+
+          python3 .titan/scripts/dv_handoff.py \
+            --check-two-key \
+            --repo "${REPO}" \
+            --pr-number "${PR_NUMBER}" \
+            --pr-title "${PR_TITLE}" \
+            --pr-body "${PR_BODY}" \
+            --dv-pr-author "${PR_AUTHOR}"
+          TWO_KEY_RC=$?
+
+          FINAL_STATE="success"
+          FINAL_DESC="Socratic review and Two-Key DV checks passed."
+          if [ "${SOCRATIC_RC}" -ne 0 ] || [ "${TWO_KEY_RC}" -ne 0 ]; then
+            FINAL_STATE="failure"
+            FINAL_DESC="Awaiting Socratic justification (!dismiss <reason>) or independent DV author."
+          fi
+
+          gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+            -f state="${FINAL_STATE}" \
+            -f context="socratic-and-dv-gate" \
+            -f description="${FINAL_DESC}" >/dev/null || true
+
+          if [ "${FINAL_STATE}" != "success" ]; then
+            exit 1
+          fi

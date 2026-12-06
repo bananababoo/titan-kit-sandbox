@@ -1,0 +1,687 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-06T20:26:03Z",
+  "project_name": "TITAN Sandbox",
+  "target_milestone": "TITAN-0 Q4 2027",
+  "llm_model": "gemini-2.5-flash",
+  "subsystems": [
+    "Compute / PEs",
+    "Memory / Buffers",
+    "Control / Command",
+    "Interconnect",
+    "Compiler / Runtime",
+    "Workloads"
+  ],
+  "nodes": [
+    {
+      "id": "milestone:titan-0-q4-2027",
+      "kind": "milestone",
+      "label": "TITAN-0 Q4 2027",
+      "subsystem": null,
+      "status_halo": "blue",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 8,
+      "summary": "Target milestone TITAN-0 Q4 2027 for TITAN Sandbox across 6 subsystems and 1 ADR(s).",
+      "quantitative_rationale": "Aggregates 6 subsystems, 1 architectural decisions, and 1 hardware/software blocks.",
+      "files": [],
+      "dv_status": null,
+      "onboarding_qa": []
+    },
+    {
+      "id": "subsystem:compute-pes",
+      "kind": "subsystem",
+      "label": "Compute / PEs",
+      "subsystem": "Compute / PEs",
+      "status_halo": "blue",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 2,
+      "summary": "Compute / PEs subsystem (1 active ADR(s)): ADR-0001 Registered 16x16 systolic PE MAC pipeline.",
+      "quantitative_rationale": "Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+      "files": [
+        "blocks/compute/pe_mac.sv",
+        "verif/compute/test_pe_mac.py"
+      ],
+      "dv_status": null,
+      "onboarding_qa": [
+        {
+          "id": "subsystem-compute-pes-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "2-stage",
+            "32-bit",
+            "40-bit",
+            "8 guard bits"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-compute-pes-q2",
+          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "40-bit",
+            "16x16",
+            "2.0 ns",
+            "310 ps"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-compute-pes-q3",
+          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
+          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-compute-pes-q4",
+          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-compute-pes-q5",
+          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "expected_concepts": [
+            "16x16",
+            "16-bit",
+            "pe_mac",
+            "systolic"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
+          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
+          "source_adr": "ADR-0001"
+        }
+      ]
+    },
+    {
+      "id": "subsystem:memory-buffers",
+      "kind": "subsystem",
+      "label": "Memory / Buffers",
+      "subsystem": "Memory / Buffers",
+      "status_halo": "green",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Memory / Buffers subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
+      "quantitative_rationale": "Awaiting initial architectural decision record for Memory / Buffers.",
+      "files": [],
+      "dv_status": null,
+      "onboarding_qa": [
+        {
+          "id": "subsystem-memory-buffers-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "2-stage",
+            "32-bit",
+            "40-bit",
+            "8 guard bits"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-memory-buffers-q2",
+          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "40-bit",
+            "16x16",
+            "2.0 ns",
+            "310 ps"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-memory-buffers-q3",
+          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
+          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-memory-buffers-q4",
+          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-memory-buffers-q5",
+          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "expected_concepts": [
+            "16x16",
+            "16-bit",
+            "pe_mac",
+            "systolic"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
+          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
+          "source_adr": "ADR-0001"
+        }
+      ]
+    },
+    {
+      "id": "subsystem:control-command",
+      "kind": "subsystem",
+      "label": "Control / Command",
+      "subsystem": "Control / Command",
+      "status_halo": "green",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Control / Command subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
+      "quantitative_rationale": "Awaiting initial architectural decision record for Control / Command.",
+      "files": [],
+      "dv_status": null,
+      "onboarding_qa": [
+        {
+          "id": "subsystem-control-command-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "2-stage",
+            "32-bit",
+            "40-bit",
+            "8 guard bits"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-control-command-q2",
+          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "40-bit",
+            "16x16",
+            "2.0 ns",
+            "310 ps"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-control-command-q3",
+          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
+          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-control-command-q4",
+          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-control-command-q5",
+          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "expected_concepts": [
+            "16x16",
+            "16-bit",
+            "pe_mac",
+            "systolic"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
+          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
+          "source_adr": "ADR-0001"
+        }
+      ]
+    },
+    {
+      "id": "subsystem:interconnect",
+      "kind": "subsystem",
+      "label": "Interconnect",
+      "subsystem": "Interconnect",
+      "status_halo": "green",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Interconnect subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
+      "quantitative_rationale": "Awaiting initial architectural decision record for Interconnect.",
+      "files": [],
+      "dv_status": null,
+      "onboarding_qa": [
+        {
+          "id": "subsystem-interconnect-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "2-stage",
+            "32-bit",
+            "40-bit",
+            "8 guard bits"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-interconnect-q2",
+          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "40-bit",
+            "16x16",
+            "2.0 ns",
+            "310 ps"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-interconnect-q3",
+          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
+          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-interconnect-q4",
+          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-interconnect-q5",
+          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "expected_concepts": [
+            "16x16",
+            "16-bit",
+            "pe_mac",
+            "systolic"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
+          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
+          "source_adr": "ADR-0001"
+        }
+      ]
+    },
+    {
+      "id": "subsystem:compiler-runtime",
+      "kind": "subsystem",
+      "label": "Compiler / Runtime",
+      "subsystem": "Compiler / Runtime",
+      "status_halo": "green",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Compiler / Runtime subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
+      "quantitative_rationale": "Awaiting initial architectural decision record for Compiler / Runtime.",
+      "files": [],
+      "dv_status": null,
+      "onboarding_qa": [
+        {
+          "id": "subsystem-compiler-runtime-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "2-stage",
+            "32-bit",
+            "40-bit",
+            "8 guard bits"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-compiler-runtime-q2",
+          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "40-bit",
+            "16x16",
+            "2.0 ns",
+            "310 ps"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-compiler-runtime-q3",
+          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
+          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-compiler-runtime-q4",
+          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-compiler-runtime-q5",
+          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "expected_concepts": [
+            "16x16",
+            "16-bit",
+            "pe_mac",
+            "systolic"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
+          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
+          "source_adr": "ADR-0001"
+        }
+      ]
+    },
+    {
+      "id": "subsystem:workloads",
+      "kind": "subsystem",
+      "label": "Workloads",
+      "subsystem": "Workloads",
+      "status_halo": "green",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Workloads subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
+      "quantitative_rationale": "Awaiting initial architectural decision record for Workloads.",
+      "files": [],
+      "dv_status": null,
+      "onboarding_qa": [
+        {
+          "id": "subsystem-workloads-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "2-stage",
+            "32-bit",
+            "40-bit",
+            "8 guard bits"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-workloads-q2",
+          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "40-bit",
+            "16x16",
+            "2.0 ns",
+            "310 ps"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-workloads-q3",
+          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
+          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-workloads-q4",
+          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "subsystem-workloads-q5",
+          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "expected_concepts": [
+            "16x16",
+            "16-bit",
+            "pe_mac",
+            "systolic"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
+          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
+          "source_adr": "ADR-0001"
+        }
+      ]
+    },
+    {
+      "id": "ADR-0001",
+      "kind": "adr",
+      "label": "ADR-0001: Registered 16x16 systolic PE MAC pipeline",
+      "subsystem": "Compute / PEs",
+      "status_halo": "blue",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 1,
+      "summary": "pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
+      "quantitative_rationale": "Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+      "files": [
+        "blocks/compute/pe_mac.sv",
+        "verif/compute/test_pe_mac.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0001",
+        "issue_state": "needs-dv",
+        "rtl_author": "alice-rtl",
+        "verified_by": null,
+        "checklist": [
+          {
+            "text": "Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+            "done": false
+          }
+        ]
+      },
+      "onboarding_qa": [
+        {
+          "id": "ADR-0001-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "2-stage",
+            "32-bit",
+            "40-bit",
+            "8 guard bits"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "ADR-0001-q2",
+          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "40-bit",
+            "16x16",
+            "2.0 ns",
+            "310 ps"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "ADR-0001-q3",
+          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
+          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "ADR-0001-q4",
+          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "1 cycle",
+            "rst_n",
+            "prod_q",
+            "acc_q"
+          ],
+          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "source_adr": "ADR-0001"
+        },
+        {
+          "id": "ADR-0001-q5",
+          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "expected_concepts": [
+            "16x16",
+            "16-bit",
+            "pe_mac",
+            "systolic"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
+          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
+          "source_adr": "ADR-0001"
+        }
+      ]
+    },
+    {
+      "id": "block:pe_mac",
+      "kind": "block",
+      "label": "pe_mac",
+      "subsystem": "Compute / PEs",
+      "status_halo": "blue",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Hardware/software block pe_mac implementing ADR-0001 (Registered 16x16 systolic PE MAC pipeline).",
+      "quantitative_rationale": "Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
+      "files": [
+        "blocks/compute/pe_mac.sv",
+        "verif/compute/test_pe_mac.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0001",
+        "issue_state": "needs-dv",
+        "rtl_author": "alice-rtl",
+        "verified_by": null,
+        "checklist": [
+          {
+            "text": "Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+            "done": false
+          }
+        ]
+      },
+      "onboarding_qa": []
+    }
+  ],
+  "edges": [
+    {
+      "source": "block:pe_mac",
+      "target": "ADR-0001",
+      "relation": "implements"
+    },
+    {
+      "source": "ADR-0001",
+      "target": "subsystem:compute-pes",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "subsystem:compute-pes",
+      "target": "milestone:titan-0-q4-2027",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "subsystem:memory-buffers",
+      "target": "milestone:titan-0-q4-2027",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "subsystem:control-command",
+      "target": "milestone:titan-0-q4-2027",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "subsystem:interconnect",
+      "target": "milestone:titan-0-q4-2027",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "subsystem:compiler-runtime",
+      "target": "milestone:titan-0-q4-2027",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "subsystem:workloads",
+      "target": "milestone:titan-0-q4-2027",
+      "relation": "belongs_to"
+    }
+  ]
+}

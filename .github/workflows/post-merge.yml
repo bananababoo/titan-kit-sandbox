@@ -1,0 +1,77 @@
+name: Post-Merge ADR and DV Handoff
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: read
+
+jobs:
+  compile-adr-and-dv-handoff:
+    name: compile-adr-and-dv-handoff
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
+    steps:
+      - name: Check out default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install toolkit Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r .titan/requirements.txt
+
+      - name: Compile immutable ADR and open DV-XXXX verification issue
+        id: handoff
+        env:
+          GITHUB_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          RTL_AUTHOR: ${{ github.event.pull_request.user.login }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
+            -H "Accept: application/vnd.github.v3.diff" > /tmp/merged_pr.diff
+
+          HANDOFF_OUT="$(
+            python3 .titan/scripts/dv_handoff.py \
+              --repo "${REPO}" \
+              --diff-file /tmp/merged_pr.diff \
+              --pr-number "${PR_NUMBER}" \
+              --pr-title "${PR_TITLE}" \
+              --pr-body "${PR_BODY}" \
+              --rtl-author "${RTL_AUTHOR}"
+          )"
+          echo "${HANDOFF_OUT}"
+
+          if echo "${HANDOFF_OUT}" | grep -q "^SKIP \[NON-RTL-PR\]"; then
+            exit 0
+          fi
+
+          ADRS_DIR="$(python3 -c 'import json; cfg=json.load(open(".titan/config.json")); print(cfg.get("paths", {}).get("adrs", "docs/adrs"))')"
+          if [ -n "$(git status --porcelain -- "${ADRS_DIR}")" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "${ADRS_DIR}"
+            git commit -m "docs(adr): record architectural decision for PR #${PR_NUMBER}"
+            git pull --rebase origin "${DEFAULT_BRANCH}"
+            git push origin "HEAD:${DEFAULT_BRANCH}"
+          fi

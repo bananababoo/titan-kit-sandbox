@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.titan/web/node_modules/
+.titan/web/dist/

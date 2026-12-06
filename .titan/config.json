@@ -1,0 +1,47 @@
+{
+  "project_name": "TITAN Sandbox",
+  "target_milestone": "TITAN-0 Q4 2027",
+  "llm": {
+    "provider": "gemini",
+    "model": "gemini-2.5-flash",
+    "api_key_env": "GEMINI_API_KEY"
+  },
+  "globs": {
+    "rtl": [
+      "**/*.sv",
+      "**/*.v"
+    ],
+    "sim": [
+      "**/*.py",
+      "**/*.cpp"
+    ]
+  },
+  "thresholds": {
+    "max_rtl_diff_lines": 400,
+    "socratic_rtl_lines": 50,
+    "prototype_ttl_days": 14,
+    "dv_stale_days": 7
+  },
+  "paths": {
+    "adrs": "docs/adrs",
+    "dismissals": ".titan/dismissals.jsonl",
+    "graph_out": ".titan/web/public/graph-index.json"
+  },
+  "quiet_weeks": [],
+  "subsystems": [
+    "Compute / PEs",
+    "Memory / Buffers",
+    "Control / Command",
+    "Interconnect",
+    "Compiler / Runtime",
+    "Workloads"
+  ],
+  "discord": {
+    "enabled": true,
+    "webhook_env": "DISCORD_WEBHOOK_URL"
+  },
+  "tools": {
+    "verilator": "verilator",
+    "yosys": "yosys"
+  }
+}
