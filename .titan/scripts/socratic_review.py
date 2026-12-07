@@ -127,7 +127,30 @@ _CORNER_RESET_HAZARD_RE = re.compile(
 )
 
 _HTML_COMMENT_STRIP_RE = re.compile(r"<!--[\s\S]*?-->")
-_LEADING_RUBRIC_TAG_RE = re.compile(r"^\s*\[[A-Z0-9 _&-]{2,24}\]\s*")
+_RAW_RUBRIC_INNER = (
+    r"(?<![A-Za-z0-9_$])\[\s*(?:GOAL[_ -]?LINK|QUANTITATIVE[_ -]?PPA|PPA[_ -]?MATH|"
+    r"(?:REJECTED[_ -]?)?ALTERNATIVES?|CORNER[_ -]?CASES?(?:[_ -]?RISKS?)?|"
+    r"SOCRATIC(?:[_ -]?REVIEW)?)\s*\]"
+)
+_RAW_RUBRIC_UNIT = (
+    rf"(?:\(\s*{_RAW_RUBRIC_INNER}\s*\)|(`|\*{{1,2}}){_RAW_RUBRIC_INNER}\1|{_RAW_RUBRIC_INNER})"
+)
+_RAW_RUBRIC_TAG_RE = re.compile(
+    rf"{_RAW_RUBRIC_INNER}[ \t]*:?[ \t]*",
+    re.IGNORECASE,
+)
+_LEADING_RAW_RUBRIC_SPAN_RE = re.compile(
+    rf"^[ \t]*(?:{_RAW_RUBRIC_UNIT}[ \t]*(?:[:\-\u2013\u2014]+[ \t]*)*)+",
+    re.IGNORECASE,
+)
+_RAW_RUBRIC_SPAN_RE = re.compile(
+    rf"[ \t]*(?:{_RAW_RUBRIC_UNIT}[ \t]*:?[ \t]*)+",
+    re.IGNORECASE,
+)
+_LEADING_RUBRIC_TAG_RE = re.compile(
+    r"^\s*\[[A-Z][A-Z0-9 _&-]{1,31}\]\s*(?:[:\-\u2013\u2014]+\s*)*",
+    re.IGNORECASE,
+)
 _FINDING_ID_EXTRACT_RE = re.compile(r"<!--\s*titan-finding:([^\s>]+)\s*-->")
 _DIFF_HUNK_LINE_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -1012,9 +1035,73 @@ def evaluate_rubrics(contributor_text: str, config: common.TitanConfig) -> list[
     return missing
 
 
+def _replace_raw_rubric_span(match: re.Match[str]) -> str:
+    line = match.string
+    start = match.start()
+    end = match.end()
+    if start == 0 or end == len(line):
+        return ""
+    prev_ch = line[start - 1]
+    next_ch = line[end]
+    is_after_open = prev_ch in "([{" or (prev_ch in "`\"'" and line[start] not in " \t")
+    is_before_close = next_ch in ",.;?!)]}" or (next_ch in "`\"'" and line[end - 1] not in " \t")
+    if is_after_open or is_before_close:
+        return ""
+    return " "
+
+
+def _strip_raw_rubric_tags_from_plain_line(raw_line: str) -> str:
+    had_leading = bool(_LEADING_RAW_RUBRIC_SPAN_RE.match(raw_line))
+    working = _LEADING_RAW_RUBRIC_SPAN_RE.sub("", raw_line) if had_leading else raw_line
+    if _RAW_RUBRIC_TAG_RE.search(working):
+        working = _RAW_RUBRIC_SPAN_RE.sub(_replace_raw_rubric_span, working)
+    cleaned = working.strip()
+    if had_leading and cleaned:
+        cleaned = common._capitalize_first_sentence(cleaned)
+    return cleaned
+
+
+def strip_raw_rubric_tags(text: str) -> str:
+    if not isinstance(text, str) or not text or not _RAW_RUBRIC_TAG_RE.search(text):
+        return text
+    out_lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped_line = raw_line.strip()
+        if not stripped_line:
+            out_lines.append(raw_line)
+            continue
+        if (
+            stripped_line.startswith("<!--") and stripped_line.endswith("-->")
+        ) or not _HTML_COMMENT_STRIP_RE.sub("", stripped_line).strip():
+            out_lines.append(raw_line)
+            continue
+        if not _RAW_RUBRIC_TAG_RE.search(raw_line):
+            out_lines.append(raw_line)
+            continue
+        if "<!--" in raw_line and "-->" in raw_line:
+            segments = re.split(r"(<!--[\s\S]*?-->)", raw_line)
+            rebuilt_parts: list[str] = []
+            for seg in segments:
+                if not seg:
+                    continue
+                if seg.startswith("<!--") and seg.endswith("-->"):
+                    rebuilt_parts.append(seg)
+                else:
+                    cleaned_seg = _strip_raw_rubric_tags_from_plain_line(seg)
+                    if cleaned_seg:
+                        rebuilt_parts.append(cleaned_seg)
+            cleaned_line = " ".join(rebuilt_parts).strip()
+        else:
+            cleaned_line = _strip_raw_rubric_tags_from_plain_line(raw_line)
+        if cleaned_line:
+            out_lines.append(cleaned_line)
+    return "\n".join(out_lines)
+
+
 def _normalize_question_for_dedup(text: str) -> str:
     without_comments = _HTML_COMMENT_STRIP_RE.sub(" ", text).strip()
-    without_tag = _LEADING_RUBRIC_TAG_RE.sub("", without_comments)
+    without_rubric = strip_raw_rubric_tags(without_comments)
+    without_tag = _LEADING_RUBRIC_TAG_RE.sub("", without_rubric)
     return re.sub(r"\s+", " ", without_tag).strip().lower()
 
 
@@ -1194,9 +1281,9 @@ def _synthesize_socratic_question_and_rubric(
             f"{r} ({RUBRIC_DESCRIPTIONS.get(r, r)})" for r in missing_rubrics
         )
         prior_questions_block = "\n".join(
-            _HTML_COMMENT_STRIP_RE.sub(" ", c.body).strip()
+            strip_raw_rubric_tags(_HTML_COMMENT_STRIP_RE.sub(" ", c.body)).strip()
             for c in socratic_bot_comments[-3:]
-            if _HTML_COMMENT_STRIP_RE.sub(" ", c.body).strip()
+            if strip_raw_rubric_tags(_HTML_COMMENT_STRIP_RE.sub(" ", c.body)).strip()
         ) or "None"
         human_replies_block = "\n".join(c.body.strip() for c in human_comments[-4:]) or "None"
 
@@ -1229,6 +1316,8 @@ def _synthesize_socratic_question_and_rubric(
             "contributor what concrete detail clears the check, and end by noting they can reply `!dismiss <reason>` "
             "(wrapped in backticks) if this is a test or throwaway PR. Never use undefined jargon such as "
             "'architectural requirement', 'sizing math', 'throughput or latency budget', 'PPA', or 'microarchitecture'. "
+            "Never emit bracketed rubric tags, enum identifiers, or template-like placeholders such as "
+            "'[GOAL_LINK]', '[GOAL-LINK]', '[PPA_MATH]', '[ALTERNATIVES]', '[CORNER_CASES]', or '[SOCRATIC]'. "
             "Never emit praise, greetings, hedging, bullet lists, markdown headings, fenced suggestion blocks, or auto-fixes, "
             "and never repeat a prior question. All required diff and PR context is already inside <TASK_INPUT>; answer "
             "directly without calling run_command, write_file, edit_file, or search_web."
@@ -1261,10 +1350,12 @@ def _synthesize_socratic_question_and_rubric(
         )
         if raw_llm:
             try:
+                sanitized_llm = strip_raw_rubric_tags(common.scrub_secrets(raw_llm))
                 cleaned_llm = common.enforce_anti_ai_voice(
-                    common.scrub_secrets(raw_llm),
+                    sanitized_llm,
                     max_sentences=3,
                 )
+                cleaned_llm = strip_raw_rubric_tags(cleaned_llm).strip()
             except ValueError:
                 cleaned_llm = ""
             if cleaned_llm and _normalize_question_for_dedup(cleaned_llm) not in prior_set:
@@ -1887,6 +1978,7 @@ def _cleanup_stale_issue_socratic_comments_best_effort(
     *,
     api_base: str = "https://api.github.com",
 ) -> None:
+    sanitized_q = strip_raw_rubric_tags(clean_question).strip()
     for cid in stale_comment_ids:
         try:
             _github_api_request(
@@ -1896,13 +1988,13 @@ def _cleanup_stale_issue_socratic_comments_best_effort(
                 api_base=api_base,
             )
         except RuntimeError as exc:
-            if _extract_http_status_code(exc) == 403 and clean_question.strip():
+            if _extract_http_status_code(exc) == 403 and sanitized_q:
                 try:
                     _github_api_request(
                         "PATCH",
                         f"/repos/{owner}/{repo_name}/issues/comments/{cid}",
                         token,
-                        payload={"body": f"{common.SOCRATIC_MARKER}\n{clean_question.strip()}"},
+                        payload={"body": f"{common.SOCRATIC_MARKER}\n{sanitized_q}"},
                         api_base=api_base,
                     )
                 except RuntimeError:
@@ -2038,7 +2130,7 @@ def submit_or_sync_pr_review(
             if norm_c:
                 latest_socratic_norm = norm_c
 
-    clean_q = clean_question.strip()
+    clean_q = strip_raw_rubric_tags(clean_question).strip()
     norm_clean_q = _normalize_question_for_dedup(clean_q) if clean_q else ""
     question_already_posted = bool(
         norm_clean_q and latest_socratic_norm is not None and latest_socratic_norm == norm_clean_q
@@ -2053,7 +2145,6 @@ def submit_or_sync_pr_review(
         rubric = socratic_outcome.focus_rubric or (
             socratic_outcome.missing_rubrics[0] if socratic_outcome.missing_rubrics else "socratic"
         )
-        rubric_tag = rubric.upper() if rubric else "SOCRATIC"
         anchor = select_socratic_inline_anchor(diff_analysis, rubric, hunks_by_path) if cap >= 1 else None
         if anchor is not None:
             a_path, a_start, a_line = anchor
@@ -2064,7 +2155,7 @@ def submit_or_sync_pr_review(
                     path=a_path,
                     start_line=a_start,
                     line=a_line,
-                    body=f"{common.SOCRATIC_MARKER}\n[{rubric_tag}] {clean_q}",
+                    body=f"{common.SOCRATIC_MARKER}\n{clean_q}",
                     finding_id=soc_fid,
                 )
                 soc_clamped = common.clamp_inline_review_comment(soc_draft, hunks_by_path)
@@ -2180,6 +2271,7 @@ def submit_or_sync_pr_review(
                 "blocking": True,
                 "inline_comments": 0,
                 "review_id": None,
+                "question_already_posted": question_already_posted,
             }
         if (
             target_event == "COMMENT"
@@ -2194,6 +2286,7 @@ def submit_or_sync_pr_review(
                 "blocking": True,
                 "inline_comments": 0,
                 "review_id": None,
+                "question_already_posted": question_already_posted,
             }
     else:
         if target_event == "APPROVE" and latest_titan_decisive == "APPROVED" and not clamped_comments:
@@ -2203,6 +2296,7 @@ def submit_or_sync_pr_review(
                 "blocking": False,
                 "inline_comments": 0,
                 "review_id": None,
+                "question_already_posted": question_already_posted,
             }
         if target_event == "COMMENT":
             dismissed_prior = False
@@ -2243,6 +2337,7 @@ def submit_or_sync_pr_review(
                     "blocking": False,
                     "inline_comments": 0,
                     "review_id": None,
+                    "question_already_posted": question_already_posted,
                 }
 
     def _build_review_payload(ev_name: str, inline_list: Sequence[dict[str, Any]], body_str: str) -> dict[str, Any]:
@@ -2286,6 +2381,7 @@ def submit_or_sync_pr_review(
                 "blocking": blocking,
                 "inline_comments": 0,
                 "review_id": None,
+                "question_already_posted": question_already_posted,
             }
 
         if code not in {403, 422}:
@@ -2330,6 +2426,7 @@ def submit_or_sync_pr_review(
                 "blocking": False,
                 "inline_comments": 0,
                 "review_id": None,
+                "question_already_posted": question_already_posted,
             }
 
         try:
@@ -2360,6 +2457,7 @@ def submit_or_sync_pr_review(
                     "blocking": blocking,
                     "inline_comments": 0,
                     "review_id": None,
+                    "question_already_posted": question_already_posted,
                 }
             if retry_code == 422 and clamped_comments:
                 posted_inline = 0
@@ -2396,6 +2494,7 @@ def submit_or_sync_pr_review(
                         "blocking": blocking,
                         "inline_comments": 0,
                         "review_id": None,
+                        "question_already_posted": question_already_posted,
                     }
             else:
                 if clean_q:
@@ -2413,6 +2512,7 @@ def submit_or_sync_pr_review(
                         "blocking": blocking,
                         "inline_comments": 0,
                         "review_id": None,
+                        "question_already_posted": question_already_posted,
                     }
                 raise
 
@@ -2445,6 +2545,7 @@ def submit_or_sync_pr_review(
         "blocking": blocking,
         "inline_comments": posted_inline,
         "review_id": created_rev_id,
+        "question_already_posted": question_already_posted,
     }
 
 
@@ -2457,16 +2558,20 @@ def post_socratic_comment_idempotent(
     *,
     api_base: str = "https://api.github.com",
 ) -> bool:
+    clean_q = strip_raw_rubric_tags(question).strip()
+    if not clean_q:
+        return False
+
     latest_bot_socratic: str | None = None
     for bot_c in existing_bot_comments:
         if SOCRATIC_MARKER in bot_c.body:
             latest_bot_socratic = _normalize_question_for_dedup(bot_c.body)
 
-    if latest_bot_socratic is not None and latest_bot_socratic == _normalize_question_for_dedup(question):
+    if latest_bot_socratic is not None and latest_bot_socratic == _normalize_question_for_dedup(clean_q):
         return False
 
     owner, repo_name = repo_slug.split("/", 1)
-    comment_body = f"{SOCRATIC_MARKER}\n{question}"
+    comment_body = f"{SOCRATIC_MARKER}\n{clean_q}"
     _github_api_request(
         "POST",
         f"/repos/{owner}/{repo_name}/issues/{pr_number}/comments",
@@ -3024,14 +3129,27 @@ def main(argv: list[str] | None = None) -> int:
             two_key_ok = not bool(args.two_key_failed)
             two_key_is_dv_pr = bool(args.two_key_is_dv_pr or args.two_key_failed)
             clean_q = ""
-            if outcome.status in {"needs_justification", "bare_dismiss_error"} and outcome.question.strip():
-                try:
-                    clean_q = common.enforce_anti_ai_voice(
-                        common.scrub_secrets(outcome.question, extra_literals=[token] if token else ()),
-                        max_sentences=3,
-                    )
-                except ValueError:
-                    clean_q = outcome.question.strip()
+            if outcome.status in {"needs_justification", "bare_dismiss_error"}:
+                sanitized_outcome_q = strip_raw_rubric_tags(
+                    common.scrub_secrets(outcome.question, extra_literals=[token] if token else ())
+                )
+                if sanitized_outcome_q.strip():
+                    try:
+                        clean_q = common.enforce_anti_ai_voice(
+                            sanitized_outcome_q,
+                            max_sentences=3,
+                        )
+                        clean_q = strip_raw_rubric_tags(clean_q).strip()
+                    except ValueError:
+                        clean_q = ""
+                if not clean_q:
+                    if outcome.status == "bare_dismiss_error":
+                        clean_q = "Provide a non-empty engineering reason after `!dismiss` to log the override."
+                    else:
+                        eff_rubric = outcome.focus_rubric or (
+                            outcome.missing_rubrics[0] if outcome.missing_rubrics else "goal_link"
+                        )
+                        clean_q = _build_deterministic_question(eff_rubric, diff_analysis, config)
 
             if offline:
                 blocking_preview = (
