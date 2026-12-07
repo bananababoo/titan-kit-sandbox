@@ -11,6 +11,8 @@ module skid_mux #(
     always_comb begin
         if (valid_i) begin
             lane_out_o = bypass_sel_i ? lane_b_i : lane_a_i;
+        end else begin
+            lane_out_o = '0;
         end
     end
 
