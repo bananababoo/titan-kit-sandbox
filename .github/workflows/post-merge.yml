@@ -39,6 +39,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+          TITAN_APP_ID: ${{ secrets.TITAN_APP_ID }}
+          TITAN_APP_PRIVATE_KEY: ${{ secrets.TITAN_APP_PRIVATE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -51,6 +53,14 @@ jobs:
           if python3 -c 'import sys; sys.path.insert(0, ".titan/scripts"); import common; cfg = common.load_config(".titan/config.json"); raise SystemExit(0 if (cfg.llm.provider == "agy" and not common.is_agy_available()) else 1)'; then
             echo "Deferring post-merge ADR and DV compilation to external agy reviewer daemon (llm.provider=agy, agy not installed on runner)."
             exit 0
+          fi
+
+          if [ -n "${TITAN_APP_ID:-}" ]; then
+            APP_TOK="$(python3 .titan/scripts/common.py --print-github-token --repo "${REPO}" 2>/dev/null || true)"
+            if [ -n "${APP_TOK}" ]; then
+              export GH_TOKEN="${APP_TOK}"
+              export GITHUB_TOKEN="${APP_TOK}"
+            fi
           fi
 
           gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
@@ -73,8 +83,17 @@ jobs:
 
           ADRS_DIR="$(python3 -c 'import json; cfg=json.load(open(".titan/config.json")); print(cfg.get("paths", {}).get("adrs", "docs/adrs"))')"
           if [ -n "$(git status --porcelain -- "${ADRS_DIR}")" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            GIT_BOT_NAME="github-actions[bot]"
+            GIT_BOT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+            if [ -n "${TITAN_APP_ID:-}" ]; then
+              GIT_ID_JSON="$(python3 .titan/scripts/common.py --print-git-identity --repo "${REPO}" 2>/dev/null || true)"
+              if [ -n "${GIT_ID_JSON}" ]; then
+                GIT_BOT_NAME="$(GIT_ID_JSON="${GIT_ID_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["GIT_ID_JSON"]).get("name") or "github-actions[bot]")' 2>/dev/null || echo "github-actions[bot]")"
+                GIT_BOT_EMAIL="$(GIT_ID_JSON="${GIT_ID_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["GIT_ID_JSON"]).get("email") or "41898282+github-actions[bot]@users.noreply.github.com")' 2>/dev/null || echo "41898282+github-actions[bot]@users.noreply.github.com")"
+              fi
+            fi
+            git config user.name "${GIT_BOT_NAME}"
+            git config user.email "${GIT_BOT_EMAIL}"
             git add "${ADRS_DIR}"
             git commit -m "docs(adr): record architectural decision for PR #${PR_NUMBER}"
             if git pull --rebase origin "${DEFAULT_BRANCH}" && git push origin "HEAD:${DEFAULT_BRANCH}"; then

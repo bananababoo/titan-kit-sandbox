@@ -27,6 +27,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.TITAN_PAT || secrets.GITHUB_TOKEN }}
+          TITAN_APP_ID: ${{ secrets.TITAN_APP_ID }}
+          TITAN_APP_PRIVATE_KEY: ${{ secrets.TITAN_APP_PRIVATE_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           REPO: ${{ github.repository }}
         run: |

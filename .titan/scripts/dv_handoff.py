@@ -367,9 +367,10 @@ def _merge_llm_adr_sections(
             raw_chk = parsed.get("checklist")
             if isinstance(raw_chk, list):
                 cleaned_chk = [
-                    common.scrub_secrets(str(item)).strip()
+                    common.strip_suggestion_blocks(common.scrub_secrets(str(item))).strip()
                     for item in raw_chk
-                    if isinstance(item, str) and common.scrub_secrets(str(item)).strip()
+                    if isinstance(item, str)
+                    and common.strip_suggestion_blocks(common.scrub_secrets(str(item))).strip()
                 ]
                 if len(cleaned_chk) >= 2:
                     merged["checklist"] = cleaned_chk[:6]
@@ -504,7 +505,9 @@ def compile_handoff_artifacts(
             "You compile merged hardware pull requests and Socratic review threads into concise, factual "
             "Architecture Decision Record sections and a DV Break-This checklist. Return JSON with keys: "
             "context, decision_and_rationale, rejected_alternatives, corner_cases, and checklist (array of 3-5 "
-            "concrete verification items). Use zero filler praise, zero hedging, and 1 to 3 sentences per section."
+            "concrete verification items). Use zero filler praise, zero hedging, zero fenced suggestion blocks, "
+            "and 1 to 3 sentences per section. All required PR and diff context is inside <TASK_INPUT>; answer "
+            "directly without calling run_command, write_file, edit_file, or search_web."
         )
         diff_excerpt = diff_text[:12000].strip()
         diff_block = f"Diff excerpt:\n{diff_excerpt}\n" if diff_excerpt else ""
@@ -1364,7 +1367,7 @@ def _run_sync_project_mode(
         print(json.dumps(plan, indent=2))
         return 1 if plan.get("two_key_violation") else 0
 
-    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    token = common.resolve_github_token_for_repo(repo_slug, offline=offline)
     if not token:
         print("ERROR [AUTH]: GITHUB_TOKEN or GH_TOKEN is required for live --sync-project.", file=sys.stderr)
         return 1
@@ -1405,8 +1408,8 @@ def _run_two_key_mode(
         if isinstance(loaded, dict):
             pr_bundle = loaded
 
-    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
     repo_slug = common.resolve_repo_slug(args.repo, repo_root=repo_root)
+    token = common.resolve_github_token_for_repo(repo_slug, offline=offline)
 
     if (
         not pr_bundle
@@ -1532,8 +1535,8 @@ def _run_compile_mode(
             except json.JSONDecodeError:
                 pass
 
-    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
     repo_slug = common.resolve_repo_slug(args.repo, repo_root=repo_root)
+    token = common.resolve_github_token_for_repo(repo_slug, offline=offline)
 
     raw_pr_num = (
         args.pr_number
@@ -1628,18 +1631,53 @@ def _run_compile_mode(
         return 1
 
     raw_comments: list[Any] = []
-    if isinstance(pr_bundle.get("comments"), list):
-        raw_comments.extend(pr_bundle["comments"])
+    bundle_comments = pr_bundle.get("comments")
+    bundle_rev_comments = pr_bundle.get("review_comments")
+    if isinstance(bundle_comments, list) or isinstance(bundle_rev_comments, list):
+        bundle_dicts: list[dict[str, Any]] = []
+        bundle_other: list[Any] = []
+        if isinstance(bundle_comments, list):
+            for entry in bundle_comments:
+                if isinstance(entry, dict):
+                    bundle_dicts.append({"_source": "issue", **entry})
+                else:
+                    bundle_other.append(entry)
+        if isinstance(bundle_rev_comments, list):
+            for entry in bundle_rev_comments:
+                if isinstance(entry, dict):
+                    bundle_dicts.append({"_source": "review_comment", **entry})
+        if isinstance(bundle_rev_comments, list):
+            bundle_dicts.sort(key=socratic_review._comment_chronological_key)
+        raw_comments.extend(bundle_dicts)
+        raw_comments.extend(bundle_other)
     elif not offline and token and repo_slug and isinstance(source_pr, int) and source_pr > 0:
         owner, repo_name = repo_slug.split("/", 1)
+        fetched_dicts: list[dict[str, Any]] = []
+        saw_review_comments = False
         try:
             fetched_comments = socratic_review._github_get_paginated_list(
                 f"/repos/{owner}/{repo_name}/issues/{source_pr}/comments?per_page=100",
                 token,
             )
-            raw_comments.extend(fetched_comments)
+            for entry in fetched_comments:
+                if isinstance(entry, dict):
+                    fetched_dicts.append({**entry, "_source": "issue"})
         except RuntimeError:
             pass
+        try:
+            fetched_rev_comments = socratic_review._github_get_paginated_list(
+                f"/repos/{owner}/{repo_name}/pulls/{source_pr}/comments?per_page=100",
+                token,
+            )
+            for entry in fetched_rev_comments:
+                if isinstance(entry, dict):
+                    fetched_dicts.append({**entry, "_source": "review_comment"})
+                    saw_review_comments = True
+        except RuntimeError:
+            pass
+        if saw_review_comments:
+            fetched_dicts.sort(key=socratic_review._comment_chronological_key)
+        raw_comments.extend(fetched_dicts)
 
     parsed_comments = [socratic_review.parse_comment_entry(c, default_author=rtl_author) for c in raw_comments]
     _, human_comments = socratic_review.partition_comments(parsed_comments)

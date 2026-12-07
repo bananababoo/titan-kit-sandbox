@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -13,7 +14,9 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import Sequence
+from typing import Any, Mapping, Sequence
+import urllib.error
+import urllib.request
 
 if __package__:
     from . import common
@@ -23,6 +26,8 @@ else:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     import common  # type: ignore[no-redef]
 
+LINT_MARKER = common.LINT_MARKER
+
 _SV_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _IMPORT_PKG_RE = re.compile(r"\bimport\s+([A-Za-z_][A-Za-z0-9_$]*)\s*::")
 _PACKAGE_DECL_RE = re.compile(r"\bpackage\s+([A-Za-z_][A-Za-z0-9_$]*)\b")
@@ -30,6 +35,38 @@ _MODULE_DECL_RE = re.compile(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_$]*)\b")
 _ALWAYS_LATCH_RE = re.compile(r"\balways_latch\b")
 _VERILATOR_LATCH_SIG_RE = re.compile(r"Latch inferred for signal\s+['\"`]?([A-Za-z0-9_$.\\]+)", re.IGNORECASE)
 _YOSYS_LATCH_SIG_RE = re.compile(r"Latch inferred for signal\s+[`'\" ]*([A-Za-z0-9_$.\\]+)", re.IGNORECASE)
+_VERILATOR_DIAG_HEADER_RE = re.compile(r"^%(Warning|Error)(?:-([A-Za-z0-9_]+))?:\s*(.*)$")
+_VERILATOR_FILE_LOC_RE = re.compile(r"^(.+?):(\d+):(?:(\d+):)?\s*(.*)$")
+_VERILATOR_CONT_PADDING_RE = re.compile(r"^\s*:\s*(?:\.\.\.\s*)?(.*)$")
+_VERILATOR_SNIPPET_LINE_RE = re.compile(r"^(\s*(?:\d+\s*)?\|.*)$")
+_VERILATOR_BOILERPLATE_RE = re.compile(
+    r"(?:"
+    r"For warning description see https?://verilator\.org\S*"
+    r"|Use\s+\"/\*\s*verilator\s+lint_off\b.*"
+    r"|Suggest use of always_latch for intentional latches.*"
+    r")",
+    re.IGNORECASE,
+)
+_YOSYS_PROC_LINE_RE = re.compile(r"\$proc\$[^'\"`\n]*?:(\d+)\$\d+")
+_YOSYS_PROC_NOISE_RE = re.compile(
+    r"(?:"
+    r"\s+(?:from|in)\s+(?:always[A-Za-z0-9_]*\s+)?process\s+"
+    r"(?:[`'\"][\\A-Za-z0-9_$.]*\$proc\$[^'\"`\n]*['\"`]|[\\A-Za-z0-9_$.]*\$proc\$(?:[^'\"`\n]*?:\d+\$\d+|[^\s'\"`.:;]+)):?"
+    r"|[`'\"][\\A-Za-z0-9_$.]*\$proc\$[^'\"`\n]*['\"`]"
+    r"|[\\A-Za-z0-9_$.]*\$proc\$(?:[^'\"`\n]*?:\d+\$\d+|[^\s'\"`.:;]+)"
+    r")",
+    re.IGNORECASE,
+)
+_YOSYS_FILE_ERR_RE = re.compile(r"^(.+?):(\d+):\s*(?:ERROR|Warning):\s*(.*)$")
+_YOSYS_MULTIDRIVEN_RE = re.compile(
+    r"multiple\s+conflicting\s+drivers\s+for\s+[`'\"\s]*([A-Za-z0-9_$.\\]+)",
+    re.IGNORECASE,
+)
+_YOSYS_UNDRIVEN_RE = re.compile(
+    r"(?:Wire|Signal|Net)\s+[`'\"\s]*([A-Za-z0-9_$.\\]+)[`'\"]?\s+is\s+used\s+but\s+has\s+no\s+driver",
+    re.IGNORECASE,
+)
+_QUOTED_SIGNAL_RE = re.compile(r"['\"`]([A-Za-z_\\][A-Za-z0-9_$.\\]*)['\"]")
 
 _WALK_EXCLUDED_DIRS = frozenset({
     ".git",
@@ -129,6 +166,173 @@ class DiffFileStats:
     @property
     def changed_lines(self) -> int:
         return self.added_lines + self.removed_lines
+
+
+def _optional_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str) and val.strip().lstrip("-").isdigit():
+        return int(val.strip())
+    return None
+
+
+@dataclass(frozen=True)
+class LintFinding:
+    severity: str
+    rule: str
+    file: str
+    line: int | None = None
+    end_line: int | None = None
+    col: int | None = None
+    signal: str = ""
+    summary: str = ""
+    fix_hint: str = ""
+    snippet: str = ""
+    tool: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "severity": self.severity,
+            "rule": self.rule,
+            "file": self.file,
+            "line": self.line,
+            "end_line": self.end_line,
+            "col": self.col,
+            "signal": self.signal,
+            "summary": self.summary,
+            "fix_hint": self.fix_hint,
+            "snippet": self.snippet,
+            "tool": self.tool,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LintFinding:
+        raw_file = str(data.get("file") or "").strip()
+        norm_file = common.normalize_rel_posix_path(raw_file) if raw_file else ""
+        return cls(
+            severity=str(data.get("severity") or "ERROR").strip().upper(),
+            rule=str(data.get("rule") or "LINT").strip(),
+            file=norm_file,
+            line=_optional_int(data.get("line")),
+            end_line=_optional_int(data.get("end_line")),
+            col=_optional_int(data.get("col")),
+            signal=str(data.get("signal") or "").strip(),
+            summary=common.strip_suggestion_blocks(str(data.get("summary") or "").strip()),
+            fix_hint=common.strip_suggestion_blocks(str(data.get("fix_hint") or "").strip()),
+            snippet=common.strip_suggestion_blocks(str(data.get("snippet") or "").rstrip()),
+            tool=str(data.get("tool") or "").strip(),
+        )
+
+
+@dataclass(frozen=True)
+class FileLintResult:
+    file: str
+    passed: bool
+    findings: tuple[LintFinding, ...] = ()
+    raw_verilator: str = ""
+    raw_yosys: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "file": self.file,
+            "passed": bool(self.passed),
+            "findings": [f.to_dict() for f in self.findings],
+            "raw_verilator": self.raw_verilator,
+            "raw_yosys": self.raw_yosys,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FileLintResult:
+        raw_findings = data.get("findings")
+        parsed_findings = (
+            tuple(LintFinding.from_dict(item) for item in raw_findings if isinstance(item, Mapping))
+            if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes))
+            else ()
+        )
+        raw_file = str(data.get("file") or "").strip()
+        return cls(
+            file=common.normalize_rel_posix_path(raw_file) if raw_file else "",
+            passed=bool(data.get("passed", len(parsed_findings) == 0)),
+            findings=parsed_findings,
+            raw_verilator=str(data.get("raw_verilator") or ""),
+            raw_yosys=str(data.get("raw_yosys") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class LintReport:
+    passed: bool
+    checked_files: tuple[str, ...] = ()
+    policy_warnings: tuple[LintFinding, ...] = ()
+    file_results: tuple[FileLintResult, ...] = ()
+    used_fallback_analyzer: bool = False
+    missing_eda_tools: tuple[str, ...] = ()
+
+    @property
+    def all_findings(self) -> list[LintFinding]:
+        combined: list[LintFinding] = list(self.policy_warnings)
+        for fr in self.file_results:
+            combined.extend(fr.findings)
+        return combined
+
+    @property
+    def error_count(self) -> int:
+        return sum(1 for f in self.all_findings if f.severity.upper() == "ERROR")
+
+    @property
+    def warning_count(self) -> int:
+        return sum(1 for f in self.all_findings if f.severity.upper() == "WARNING")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": bool(self.passed),
+            "checked_files": list(self.checked_files),
+            "policy_warnings": [f.to_dict() for f in self.policy_warnings],
+            "file_results": [fr.to_dict() for fr in self.file_results],
+            "findings": [f.to_dict() for f in self.all_findings],
+            "error_count": self.error_count,
+            "warning_count": self.warning_count,
+            "used_fallback_analyzer": bool(self.used_fallback_analyzer),
+            "missing_eda_tools": list(self.missing_eda_tools),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LintReport:
+        raw_checked = data.get("checked_files")
+        checked_files = (
+            tuple(common.normalize_rel_posix_path(str(p)) for p in raw_checked if str(p).strip())
+            if isinstance(raw_checked, Sequence) and not isinstance(raw_checked, (str, bytes))
+            else ()
+        )
+        raw_policy = data.get("policy_warnings")
+        policy_warnings = (
+            tuple(LintFinding.from_dict(item) for item in raw_policy if isinstance(item, Mapping))
+            if isinstance(raw_policy, Sequence) and not isinstance(raw_policy, (str, bytes))
+            else ()
+        )
+        raw_results = data.get("file_results")
+        file_results = (
+            tuple(FileLintResult.from_dict(item) for item in raw_results if isinstance(item, Mapping))
+            if isinstance(raw_results, Sequence) and not isinstance(raw_results, (str, bytes))
+            else ()
+        )
+        raw_missing = data.get("missing_eda_tools")
+        missing_eda = (
+            tuple(str(t).strip() for t in raw_missing if str(t).strip())
+            if isinstance(raw_missing, Sequence) and not isinstance(raw_missing, (str, bytes))
+            else ()
+        )
+        default_passed = all(fr.passed for fr in file_results)
+        return cls(
+            passed=bool(data.get("passed", default_passed)),
+            checked_files=checked_files,
+            policy_warnings=policy_warnings,
+            file_results=file_results,
+            used_fallback_analyzer=bool(data.get("used_fallback_analyzer", False)),
+            missing_eda_tools=missing_eda,
+        )
 
 
 @dataclass(frozen=True)
@@ -912,10 +1116,10 @@ def _spans_conflict(a: DriverSpan, b: DriverSpan) -> bool:
     return True
 
 
-def _check_structural_balance(tokens: Sequence[SVToken]) -> str | None:
-    delim_stack: list[str] = []
+def _check_structural_balance(tokens: Sequence[SVToken]) -> tuple[str, int | None] | None:
+    delim_stack: list[tuple[str, int]] = []
     match_open = {")": "(", "]": "[", "}": "{"}
-    block_stack: list[str] = []
+    block_stack: list[tuple[str, int]] = []
     block_pairs = {
         "module": "endmodule",
         "macromodule": "endmodule",
@@ -935,42 +1139,197 @@ def _check_structural_balance(tokens: Sequence[SVToken]) -> str | None:
         val = tok.value
         if tok.kind == "OP":
             if val in ("(", "[", "{"):
-                delim_stack.append(val)
+                delim_stack.append((val, tok.line))
             elif val in match_open:
-                if not delim_stack or delim_stack[-1] != match_open[val]:
-                    return f"Unmatched delimiter '{val}' on line {tok.line}"
+                if not delim_stack or delim_stack[-1][0] != match_open[val]:
+                    return (f"Unmatched delimiter '{val}' on line {tok.line}", tok.line)
                 delim_stack.pop()
         elif tok.kind == "IDENT":
             if val in block_pairs:
-                block_stack.append(block_pairs[val])
+                block_stack.append((block_pairs[val], tok.line))
             elif val in close_to_expected:
-                if not block_stack or block_stack[-1] != val:
-                    return f"Unexpected '{val}' on line {tok.line}"
+                if not block_stack or block_stack[-1][0] != val:
+                    return (f"Unexpected '{val}' on line {tok.line}", tok.line)
                 block_stack.pop()
 
     if delim_stack:
-        return f"Unclosed delimiter '{delim_stack[-1]}'"
+        open_ch, open_ln = delim_stack[-1]
+        return (f"Unclosed delimiter '{open_ch}'", open_ln)
     if block_stack:
-        return f"Missing closing '{block_stack[-1]}'"
+        exp_kw, open_ln = block_stack[-1]
+        return (f"Missing closing '{exp_kw}'", open_ln)
     return None
 
 
-def analyze_sv_file_builtin(
+def _extract_always_block_spans(tokens: Sequence[SVToken]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    n = len(tokens)
+    pos = 0
+    while pos < n:
+        tok = tokens[pos]
+        val = tok.value
+        if tok.kind == "IDENT" and val in ("always_comb", "always_ff", "always"):
+            start_line = tok.line
+            cur = pos + 1
+            is_proc_always = val in ("always_comb", "always_ff")
+            if cur < n and tokens[cur].value == "@*":
+                is_proc_always = True
+                cur += 1
+            elif cur < n and tokens[cur].value == "@":
+                is_proc_always = True
+                cur += 1
+                if cur < n and tokens[cur].value == "*":
+                    cur += 1
+                elif cur < n and tokens[cur].value == "(":
+                    cur = _find_matching_delim(tokens, cur, "(", ")") + 1
+            if not is_proc_always:
+                pos += 1
+                continue
+            end_limit = cur
+            while end_limit < n and tokens[end_limit].value != "endmodule":
+                end_limit += 1
+            if cur < end_limit and tokens[cur].value == "begin":
+                depth = 1
+                scan = cur + 1
+                end_tok_idx = cur
+                while scan < end_limit:
+                    sval = tokens[scan].value
+                    if tokens[scan].kind == "IDENT" and sval == "begin":
+                        depth += 1
+                    elif tokens[scan].kind == "IDENT" and sval == "end":
+                        depth -= 1
+                        if depth == 0:
+                            end_tok_idx = scan
+                            break
+                    scan += 1
+                spans.append((start_line, tokens[end_tok_idx].line))
+                pos = end_tok_idx + 1
+                continue
+            if cur < end_limit:
+                _, _, next_p = _parse_proc_stmt(tokens, cur, end_limit, ProcContext(), set())
+                last_idx = max(cur, min(next_p - 1, end_limit - 1))
+                spans.append((start_line, tokens[last_idx].line))
+                pos = max(pos + 1, next_p)
+                continue
+        pos += 1
+    return spans
+
+
+def _resolve_block_end_line(
+    line: int | None,
+    spans: Sequence[tuple[int, int]],
+    *,
+    max_span: int = 25,
+) -> int | None:
+    if line is None or line < 1:
+        return None
+    best: tuple[int, int] | None = None
+    for b_start, b_end in spans:
+        if b_start <= line <= b_end:
+            if best is None or (b_end - b_start) < (best[1] - best[0]):
+                best = (b_start, b_end)
+    if best is None:
+        return None
+    if best[1] > line and (best[1] - line) <= max_span:
+        return best[1]
+    return None
+
+
+def _synthesize_source_snippet(
+    source_lines: Sequence[str],
+    line: int | None,
+    col: int | None = None,
+) -> str:
+    if line is None or line < 1 or line > len(source_lines):
+        return ""
+    src_line = source_lines[line - 1].rstrip("\r\n")
+    if not src_line.strip():
+        return ""
+    if col is not None and 1 <= col <= len(src_line):
+        offset = col - 1
+    else:
+        offset = len(src_line) - len(src_line.lstrip(" \t"))
+    m_tok = re.match(r"[A-Za-z0-9_$]+", src_line[offset:])
+    tok_len = len(m_tok.group(0)) if m_tok else 1
+    caret_pad = "".join("\t" if ch == "\t" else " " for ch in src_line[:offset])
+    caret = f"{caret_pad}^{'~' * max(0, tok_len - 1)}"
+    gutter = str(line)
+    return f"{gutter} | {src_line}\n{' ' * len(gutter)} | {caret}"
+
+
+def _normalize_snippet_lines(raw_lines: Sequence[str]) -> str:
+    pairs: list[tuple[str, str]] = []
+    for raw in raw_lines:
+        pipe_idx = raw.find("|")
+        if pipe_idx == -1:
+            continue
+        left = raw[:pipe_idx].strip()
+        right = raw[pipe_idx + 1 :].rstrip("\r\n")
+        pairs.append((left, right))
+    if not pairs:
+        return ""
+    gutter_w = max((len(left) for left, _ in pairs), default=0)
+    rendered: list[str] = []
+    for left, right in pairs:
+        prefix = f"{left.rjust(gutter_w)} |" if gutter_w > 0 else "|"
+        rendered.append(f"{prefix}{right}".rstrip())
+    return "\n".join(rendered)
+
+
+def _rule_default_fix_hint(rule: str) -> str:
+    upper = rule.upper()
+    if upper == "LATCH":
+        return "Assign all outputs across every combinational branch or use always_ff."
+    if upper == "MULTIDRIVEN":
+        return "Drive each signal from a single always block or continuous assign statement."
+    if upper == "UNDRIVEN":
+        return "Connect a valid source or assign a value to this signal, or remove it if unused."
+    if upper == "DECLFILENAME":
+        return "Rename the module declaration or the file so the module name matches the file stem."
+    if upper in {"COMB-LOOP", "UNOPTFLAT", "UNOPT"}:
+        return "Break the combinational feedback cycle by registering the feedback path in an always_ff block."
+    if upper == "BLKSEQ":
+        return "Use non-blocking assignments (<=) inside clocked sequential always_ff blocks."
+    if upper == "CASEINCOMPLETE":
+        return "Add a default branch or cover all case values explicitly."
+    if upper in {"WIDTH", "WIDTHTRUNC", "WIDTHEXPAND"}:
+        return "Match LHS and RHS bit-widths explicitly using slices, concatenation, or parameter widths."
+    if upper in {"UNUSED", "UNUSEDSIGNAL", "UNUSEDPARAM"}:
+        return "Connect or reference the unused declaration, or remove it from the module."
+    return "Update the SystemVerilog construct at this location to resolve the lint error."
+
+
+def _analyze_sv_file_builtin_findings(
     target_path: Path,
     display_rel: str,
     raw_source: str,
     pkg_files: Sequence[Path],
     repo_module_ports: dict[str, dict[str, str]],
-) -> list[str]:
-    errors: list[str] = []
+) -> list[LintFinding]:
+    findings: list[LintFinding] = []
+    source_lines = raw_source.splitlines()
     tokens = tokenize_sv(raw_source)
 
-    balance_err = _check_structural_balance(tokens)
-    if balance_err is not None:
-        return [f"ERROR [LINT]: {display_rel}: {balance_err}."]
+    balance_res = _check_structural_balance(tokens)
+    if balance_res is not None:
+        balance_err, err_line = balance_res
+        return [
+            LintFinding(
+                severity="ERROR",
+                rule="LINT",
+                file=display_rel,
+                line=err_line,
+                summary=f"{balance_err}.",
+                fix_hint=_rule_default_fix_hint("LINT"),
+                snippet=_synthesize_source_snippet(source_lines, err_line),
+                tool="builtin",
+            )
+        ]
 
     if target_path.suffix.lower() in (".svh", ".vh"):
         return []
+
+    always_spans = _extract_always_block_spans(tokens)
 
     pkg_constants: set[str] = set()
     pkg_types: set[str] = set()
@@ -1006,15 +1365,36 @@ def analyze_sv_file_builtin(
         pos += 1
 
     if not modules and not has_non_module_unit:
-        return [f"ERROR [LINT]: {display_rel}: No SystemVerilog module, package, or interface found."]
+        return [
+            LintFinding(
+                severity="ERROR",
+                rule="LINT",
+                file=display_rel,
+                line=1 if source_lines else None,
+                summary="No SystemVerilog module, package, or interface found.",
+                fix_hint="Declare a valid module, package, or interface in this file.",
+                snippet=_synthesize_source_snippet(source_lines, 1 if source_lines else None),
+                tool="builtin",
+            )
+        ]
 
     if modules:
         stem = target_path.stem
         declared_names = [m[0] for m in modules]
         if stem not in declared_names:
-            errors.append(
-                f"ERROR [DECLFILENAME]: {display_rel}: Declared module '{declared_names[0]}' "
-                f"does not match filename '{stem}'."
+            decl_line = tokens[modules[0][1]].line
+            findings.append(
+                LintFinding(
+                    severity="ERROR",
+                    rule="DECLFILENAME",
+                    file=display_rel,
+                    line=decl_line,
+                    signal=declared_names[0],
+                    summary=f"Declared module '{declared_names[0]}' does not match filename '{stem}'.",
+                    fix_hint=_rule_default_fix_hint("DECLFILENAME"),
+                    snippet=_synthesize_source_snippet(source_lines, decl_line),
+                    tool="builtin",
+                )
             )
 
     local_ports_map = _extract_module_ports_map(tokens)
@@ -1032,10 +1412,13 @@ def analyze_sv_file_builtin(
         used_signals: set[str] = set()
         unknown_inst_lvalues: set[str] = set()
         drivers: dict[str, list[DriverSpan]] = {}
+        sig_decl_lines: dict[str, int] = {}
         stmt_seq = 0
 
-        def add_driver(sig: str, span: DriverSpan) -> None:
+        def add_driver(sig: str, span: DriverSpan, line_no: int | None = None) -> None:
             drivers.setdefault(sig, []).append(span)
+            if line_no is not None and sig not in sig_decl_lines:
+                sig_decl_lines[sig] = line_no
 
         cur = m_start + 2
         if cur < m_end and tokens[cur].value in ("automatic", "static"):
@@ -1083,21 +1466,25 @@ def analyze_sv_file_builtin(
                     pname, has_init, prds = _extract_decl_name_and_reads(item, known_types, constants)
                     used_signals.update(prds)
                     if pname:
+                        p_line = item[-1].line if item else tokens[cur].line
+                        sig_decl_lines.setdefault(pname, p_line)
                         if sticky_dir == "input":
                             input_ports.add(pname)
-                            add_driver(pname, DriverSpan(f"port:{pname}", None, None))
+                            add_driver(pname, DriverSpan(f"port:{pname}", None, None), p_line)
                         elif sticky_dir == "inout":
                             inout_ports.add(pname)
-                            add_driver(pname, DriverSpan(f"port:{pname}", None, None))
+                            add_driver(pname, DriverSpan(f"port:{pname}", None, None), p_line)
                         else:
                             output_ports.add(pname)
                             if has_init:
-                                add_driver(pname, DriverSpan(f"port_init:{pname}", None, None))
+                                add_driver(pname, DriverSpan(f"port_init:{pname}", None, None), p_line)
             else:
                 for item in p_items:
                     pname, _, _ = _extract_decl_name_and_reads(item, known_types)
                     if pname:
                         header_ports.add(pname)
+                        if item:
+                            sig_decl_lines.setdefault(pname, item[-1].line)
             cur = close_ports + 1
 
         if cur < m_end and tokens[cur].value == ";":
@@ -1176,16 +1563,18 @@ def analyze_sv_file_builtin(
                         pname, has_init, rds = _extract_decl_name_and_reads(item, known_types, constants)
                         used_signals.update(rds)
                         if pname:
+                            p_line = item[-1].line if item else tok.line
+                            sig_decl_lines.setdefault(pname, p_line)
                             if val == "input":
                                 input_ports.add(pname)
-                                add_driver(pname, DriverSpan(f"port:{pname}", None, None))
+                                add_driver(pname, DriverSpan(f"port:{pname}", None, None), p_line)
                             elif val == "inout":
                                 inout_ports.add(pname)
-                                add_driver(pname, DriverSpan(f"port:{pname}", None, None))
+                                add_driver(pname, DriverSpan(f"port:{pname}", None, None), p_line)
                             else:
                                 output_ports.add(pname)
                                 if has_init:
-                                    add_driver(pname, DriverSpan(f"decl:{stmt_seq}", None, None))
+                                    add_driver(pname, DriverSpan(f"decl:{stmt_seq}", None, None), p_line)
                     b_pos = semi + 1
                     continue
 
@@ -1209,13 +1598,14 @@ def analyze_sv_file_builtin(
                         for tgt in _extract_lhs_targets(lhs_t, known_types):
                             used_signals.update(tgt.index_reads)
                             bit_r = None if in_generate else tgt.bit_range
-                            add_driver(tgt.base, DriverSpan(f"assign:{stmt_seq}", tgt.field, bit_r))
+                            add_driver(tgt.base, DriverSpan(f"assign:{stmt_seq}", tgt.field, bit_r), tok.line)
                     b_pos = semi + 1
                     continue
 
                 if val in ("always_comb", "always_ff", "always_latch", "always", "initial"):
                     stmt_seq += 1
                     block_id = f"{val}:{stmt_seq}"
+                    proc_line = tok.line
                     p_cur = b_pos + 1
                     is_comb = False
                     if val == "always_comb":
@@ -1262,15 +1652,25 @@ def analyze_sv_file_builtin(
                     if val != "initial":
                         for tgt in p_ctx.assigned_targets:
                             bit_r = None if in_generate else tgt.bit_range
-                            add_driver(tgt.base, DriverSpan(block_id, tgt.field, bit_r))
+                            add_driver(tgt.base, DriverSpan(block_id, tgt.field, bit_r), proc_line)
 
                     if is_comb:
                         latched = sorted((may_s - must_s) - p_ctx.local_vars)
+                        proc_end = _resolve_block_end_line(proc_line, always_spans)
                         for l_sig in latched:
-                            errors.append(
-                                f"ERROR [LATCH]: {display_rel}: Inferred latch on signal '{l_sig}' "
-                                "in combinational block. Assign all outputs across every combinational "
-                                "branch or use always_ff."
+                            findings.append(
+                                LintFinding(
+                                    severity="ERROR",
+                                    rule="LATCH",
+                                    file=display_rel,
+                                    line=proc_line,
+                                    end_line=proc_end,
+                                    signal=l_sig,
+                                    summary=f"Inferred latch on signal '{l_sig}' in combinational block.",
+                                    fix_hint=_rule_default_fix_hint("LATCH"),
+                                    snippet=_synthesize_source_snippet(source_lines, proc_line),
+                                    tool="builtin",
+                                )
                             )
 
                     b_pos = next_p if next_p > b_pos else b_pos + 1
@@ -1351,9 +1751,11 @@ def analyze_sv_file_builtin(
                         vname, has_init, rds = _extract_decl_name_and_reads(item, known_types, constants)
                         used_signals.update(rds)
                         if vname:
+                            d_line = item[-1].line if item else tok.line
+                            sig_decl_lines.setdefault(vname, d_line)
                             internal_signals.add(vname)
                             if has_init:
-                                add_driver(vname, DriverSpan(f"decl:{stmt_seq}", None, None))
+                                add_driver(vname, DriverSpan(f"decl:{stmt_seq}", None, None), d_line)
                     b_pos = semi + 1
                     continue
 
@@ -1369,7 +1771,7 @@ def analyze_sv_file_builtin(
                             for tgt in _extract_lhs_targets(args_list[0], known_types):
                                 used_signals.update(tgt.index_reads)
                                 bit_r = None if in_generate else tgt.bit_range
-                                add_driver(tgt.base, DriverSpan(f"gate:{stmt_seq}", tgt.field, bit_r))
+                                add_driver(tgt.base, DriverSpan(f"gate:{stmt_seq}", tgt.field, bit_r), tok.line)
                             for in_arg in args_list[1:]:
                                 used_signals.update(_extract_expr_reads(in_arg, known_types))
                     b_pos = semi + 1
@@ -1434,6 +1836,7 @@ def analyze_sv_file_builtin(
                                             add_driver(
                                                 tgt.base,
                                                 DriverSpan(f"{inst_id}:{port_name}", tgt.field, bit_r),
+                                                conn[0].line,
                                             )
                                     elif pdir == "input":
                                         used_signals.update(_extract_expr_reads(conn_expr, known_types))
@@ -1463,9 +1866,11 @@ def analyze_sv_file_builtin(
                             vname, has_init, rds = _extract_decl_name_and_reads(item, known_types, constants)
                             used_signals.update(rds)
                             if vname:
+                                d_line = item[-1].line if item else tok.line
+                                sig_decl_lines.setdefault(vname, d_line)
                                 internal_signals.add(vname)
                                 if has_init:
-                                    add_driver(vname, DriverSpan(f"decl:{stmt_seq}", None, None))
+                                    add_driver(vname, DriverSpan(f"decl:{stmt_seq}", None, None), d_line)
 
                     b_pos = semi + 1
                     continue
@@ -1485,16 +1890,38 @@ def analyze_sv_file_builtin(
                 if has_conflict:
                     break
             if has_conflict:
-                errors.append(
-                    f"ERROR [MULTIDRIVEN]: {display_rel}: Multiple conflicting drivers on signal '{sig}'."
+                d_ln = sig_decl_lines.get(sig)
+                findings.append(
+                    LintFinding(
+                        severity="ERROR",
+                        rule="MULTIDRIVEN",
+                        file=display_rel,
+                        line=d_ln,
+                        signal=sig,
+                        summary=f"Multiple conflicting drivers on signal '{sig}'.",
+                        fix_hint=_rule_default_fix_hint("MULTIDRIVEN"),
+                        snippet=_synthesize_source_snippet(source_lines, d_ln),
+                        tool="builtin",
+                    )
                 )
 
         reported_undriven: set[str] = set()
         for out_sig in sorted(output_ports):
             if out_sig not in drivers and out_sig not in unknown_inst_lvalues:
                 reported_undriven.add(out_sig)
-                errors.append(
-                    f"ERROR [UNDRIVEN]: {display_rel}: Output port '{out_sig}' has no driver."
+                d_ln = sig_decl_lines.get(out_sig)
+                findings.append(
+                    LintFinding(
+                        severity="ERROR",
+                        rule="UNDRIVEN",
+                        file=display_rel,
+                        line=d_ln,
+                        signal=out_sig,
+                        summary=f"Output port '{out_sig}' has no driver.",
+                        fix_hint=_rule_default_fix_hint("UNDRIVEN"),
+                        snippet=_synthesize_source_snippet(source_lines, d_ln),
+                        tool="builtin",
+                    )
                 )
 
         for u_sig in sorted(used_signals):
@@ -1503,9 +1930,19 @@ def analyze_sv_file_builtin(
             if u_sig in internal_signals or u_sig in header_ports:
                 if u_sig not in drivers and u_sig not in unknown_inst_lvalues:
                     reported_undriven.add(u_sig)
-                    errors.append(
-                        f"ERROR [UNDRIVEN]: {display_rel}: Signal '{u_sig}' is used in an expression "
-                        "but has no driver."
+                    d_ln = sig_decl_lines.get(u_sig)
+                    findings.append(
+                        LintFinding(
+                            severity="ERROR",
+                            rule="UNDRIVEN",
+                            file=display_rel,
+                            line=d_ln,
+                            signal=u_sig,
+                            summary=f"Signal '{u_sig}' is used in an expression but has no driver.",
+                            fix_hint=_rule_default_fix_hint("UNDRIVEN"),
+                            snippet=_synthesize_source_snippet(source_lines, d_ln),
+                            tool="builtin",
+                        )
                     )
             elif (
                 u_sig not in input_ports
@@ -1516,23 +1953,136 @@ def analyze_sv_file_builtin(
                 and u_sig not in unknown_inst_lvalues
             ):
                 reported_undriven.add(u_sig)
-                errors.append(
-                    f"ERROR [UNDRIVEN]: {display_rel}: Net '{u_sig}' is used in an expression "
-                    "without a driver."
+                d_ln = sig_decl_lines.get(u_sig)
+                findings.append(
+                    LintFinding(
+                        severity="ERROR",
+                        rule="UNDRIVEN",
+                        file=display_rel,
+                        line=d_ln,
+                        signal=u_sig,
+                        summary=f"Net '{u_sig}' is used in an expression without a driver.",
+                        fix_hint=_rule_default_fix_hint("UNDRIVEN"),
+                        snippet=_synthesize_source_snippet(source_lines, d_ln),
+                        tool="builtin",
+                    )
                 )
 
-    return errors
+    return findings
+
+
+def analyze_sv_file_builtin(
+    target_path: Path,
+    display_rel: str,
+    raw_source: str,
+    pkg_files: Sequence[Path],
+    repo_module_ports: dict[str, dict[str, str]],
+) -> list[str]:
+    findings = _analyze_sv_file_builtin_findings(
+        target_path,
+        display_rel,
+        raw_source,
+        pkg_files,
+        repo_module_ports,
+    )
+    rendered: list[str] = []
+    for f in findings:
+        if f.rule == "LATCH" and f.fix_hint:
+            rendered.append(f"ERROR [{f.rule}]: {f.file}: {f.summary} {f.fix_hint}".strip())
+        else:
+            rendered.append(f"ERROR [{f.rule}]: {f.file}: {f.summary}".strip())
+    return rendered
+
+
+def _unquote_git_path_token(raw: str) -> str:
+    token = raw.split("\t", 1)[0].strip()
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        inner = token[1:-1]
+        out: list[str] = []
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if nxt == "\\":
+                    out.append("\\")
+                    i += 2
+                    continue
+                if nxt == '"':
+                    out.append('"')
+                    i += 2
+                    continue
+                if nxt == "t":
+                    out.append("\t")
+                    i += 2
+                    continue
+                if nxt == "n":
+                    out.append("\n")
+                    i += 2
+                    continue
+                if nxt == "r":
+                    out.append("\r")
+                    i += 2
+                    continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    return token
 
 
 def _clean_diff_header_path(raw: str) -> str | None:
-    token = raw.split("\t", 1)[0].strip()
-    if token.startswith('"') and token.endswith('"') and len(token) >= 2:
-        token = token[1:-1]
+    token = _unquote_git_path_token(raw)
     if token == "/dev/null" or not token:
         return None
     if token.startswith("a/") or token.startswith("b/"):
         token = token[2:]
-    return common.normalize_rel_posix_path(token)
+    norm = common.normalize_rel_posix_path(token)
+    return norm or None
+
+
+def _clean_rename_header_path(raw: str) -> str | None:
+    token = _unquote_git_path_token(raw)
+    if token == "/dev/null" or not token:
+        return None
+    norm = common.normalize_rel_posix_path(token)
+    return norm or None
+
+
+def _parse_diff_git_header_paths(line: str) -> tuple[str | None, str | None]:
+    rest = line[len("diff --git ") :].strip()
+    if not rest:
+        return (None, None)
+
+    if rest.startswith('"'):
+        i = 1
+        n = len(rest)
+        while i < n:
+            if rest[i] == "\\":
+                i += 2
+                continue
+            if rest[i] == '"':
+                first_raw = rest[: i + 1]
+                second_raw = rest[i + 1 :].strip()
+                return (_clean_diff_header_path(first_raw), _clean_diff_header_path(second_raw))
+            i += 1
+
+    if rest.endswith('"') and ' "' in rest:
+        q_pos = rest.find(' "')
+        first_raw = rest[:q_pos].strip()
+        second_raw = rest[q_pos + 1 :].strip()
+        return (_clean_diff_header_path(first_raw), _clean_diff_header_path(second_raw))
+
+    if rest.startswith("a/") and " b/" in rest:
+        b_idx = rest.find(" b/")
+        first_raw = rest[:b_idx]
+        second_raw = rest[b_idx + 1 :]
+        return (_clean_diff_header_path(first_raw), _clean_diff_header_path(second_raw))
+
+    parts = rest.split(None, 1)
+    if len(parts) == 2:
+        return (_clean_diff_header_path(parts[0]), _clean_diff_header_path(parts[1]))
+    return (None, None)
 
 
 def parse_unified_diff(diff_text: str) -> list[DiffFileStats]:
@@ -1571,10 +2121,24 @@ def parse_unified_diff(diff_text: str) -> list[DiffFileStats]:
         if line.startswith("diff --git "):
             flush_current()
             in_file = True
-            parts = line.split()
-            if len(parts) >= 4:
-                old_path = _clean_diff_header_path(parts[2])
-                new_path = _clean_diff_header_path(parts[3])
+            old_path, new_path = _parse_diff_git_header_paths(line)
+            continue
+
+        if not in_hunk and (line.startswith("rename from ") or line.startswith("copy from ")):
+            in_file = True
+            prefix_len = len("rename from ") if line.startswith("rename from ") else len("copy from ")
+            parsed_from = _clean_rename_header_path(line[prefix_len:])
+            if parsed_from is not None:
+                old_path = parsed_from
+            continue
+
+        if not in_hunk and (line.startswith("rename to ") or line.startswith("copy to ")):
+            in_file = True
+            prefix_len = len("rename to ") if line.startswith("rename to ") else len("copy to ")
+            parsed_to = _clean_rename_header_path(line[prefix_len:])
+            if parsed_to is not None:
+                new_path = parsed_to
+                is_deleted = False
             continue
 
         if (
@@ -1734,6 +2298,13 @@ def build_verilator_command(
     return cmd
 
 
+def _quote_yosys_arg(raw_arg: str) -> str:
+    if not raw_arg or any(ch.isspace() or ch in '";#\'\\' for ch in raw_arg):
+        escaped = raw_arg.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return raw_arg
+
+
 def build_yosys_command(
     yosys_bin: str,
     target_file: Path,
@@ -1742,8 +2313,8 @@ def build_yosys_command(
     *,
     explicit_always_latch: bool = False,
 ) -> list[str]:
-    inc_tokens = [shlex.quote(f"-I{inc}") for inc in inc_dirs]
-    file_tokens = [shlex.quote(str(p)) for p in (*pkg_files, target_file)]
+    inc_tokens = [_quote_yosys_arg(f"-I{inc}") for inc in inc_dirs]
+    file_tokens = [_quote_yosys_arg(str(p)) for p in (*pkg_files, target_file)]
     read_args = " ".join([*inc_tokens, *file_tokens])
     yosys_script = (
         f"read_verilog -sv {read_args}; "
@@ -1754,18 +2325,514 @@ def build_yosys_command(
     return [yosys_bin, "-Q", "-T", "-p", yosys_script]
 
 
-def _extract_latch_signal(verilator_output: str, yosys_output: str) -> str | None:
+def _clean_signal_name(
+    raw_sig: str,
+    declared_modules: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    cleaned = raw_sig.strip().strip("`'\".,:;()[]{}")
+    cleaned = cleaned.replace("\\", "").strip(".")
+    if not cleaned:
+        return ""
+    if "." in cleaned:
+        head, tail = cleaned.split(".", 1)
+        if head in declared_modules or ("." not in tail and _IDENT_TOKEN_RE.fullmatch(tail)):
+            cleaned = tail
+    return cleaned.strip("`'\".,:;")
+
+
+def _extract_latch_signal(
+    verilator_output: str,
+    yosys_output: str,
+    declared_modules: set[str] | frozenset[str] = frozenset(),
+) -> str | None:
     v_match = _VERILATOR_LATCH_SIG_RE.search(verilator_output)
     if v_match:
-        sig = v_match.group(1).split("\\")[-1].strip("`'\"")
+        sig = _clean_signal_name(v_match.group(1), declared_modules)
         if sig:
             return sig
     y_match = _YOSYS_LATCH_SIG_RE.search(yosys_output)
     if y_match:
-        sig = y_match.group(1).split("\\")[-1].strip("`'\"")
+        sig = _clean_signal_name(y_match.group(1), declared_modules)
         if sig:
             return sig
     return None
+
+
+def _normalize_diagnostic_paths(
+    text: str,
+    repo_root: Path,
+    target_path: Path,
+    display_rel: str,
+) -> str:
+    if not text:
+        return ""
+    out = text
+    for cand_target in (str(target_path.resolve()), str(target_path)):
+        if cand_target and cand_target != display_rel:
+            out = out.replace(cand_target, display_rel)
+    for cand_root in (str(repo_root.resolve()), str(repo_root)):
+        root_prefix = cand_root.rstrip("/") + "/"
+        if root_prefix != "/":
+            out = out.replace(root_prefix, "")
+    if display_rel:
+        abs_rel_re = re.compile(
+            r"(?:(?<=^)|(?<=[\s`'\"(=$]))(?:[A-Za-z]:)?/"
+            r"(?:[^\s/:\n\r'\"`$]+(?: +[^\s/:\n\r'\"`$]+)*/)*"
+            + re.escape(display_rel)
+        )
+        out = abs_rel_re.sub(display_rel, out)
+    return common.scrub_secrets(out)
+
+
+def _normalize_reported_file(
+    raw_file: str,
+    repo_root: Path,
+    target_path: Path,
+    display_rel: str,
+) -> str:
+    cleaned = raw_file.strip().strip("'\"")
+    if not cleaned:
+        return display_rel
+    if cleaned in {str(target_path), str(target_path.resolve()), target_path.name, display_rel}:
+        return display_rel
+    if display_rel and cleaned.replace("\\", "/").endswith("/" + display_rel):
+        return display_rel
+    cand = Path(cleaned)
+    if cand.is_absolute():
+        try:
+            return cand.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            return cand.name
+    return common.normalize_rel_posix_path(cleaned) or display_rel
+
+
+def _normalize_verilator_rule(raw_code: str | None, msg: str) -> str:
+    if raw_code:
+        upper = raw_code.strip().upper()
+        if upper in {"UNOPTFLAT", "UNOPT"}:
+            return "COMB-LOOP"
+        return upper
+    low = msg.lower()
+    if "latch" in low:
+        return "LATCH"
+    if "multidriven" in low or ("multiple" in low and "driver" in low):
+        return "MULTIDRIVEN"
+    if "no driver" in low or "undriven" in low:
+        return "UNDRIVEN"
+    if "declfilename" in low:
+        return "DECLFILENAME"
+    if "loop" in low:
+        return "COMB-LOOP"
+    return "LINT"
+
+
+def _extract_signal_from_message(
+    msg: str,
+    declared_modules: set[str] | frozenset[str],
+) -> str:
+    m_latch = _VERILATOR_LATCH_SIG_RE.search(msg)
+    if m_latch:
+        return _clean_signal_name(m_latch.group(1), declared_modules)
+    for m_q in _QUOTED_SIGNAL_RE.finditer(msg):
+        cand = _clean_signal_name(m_q.group(1), declared_modules)
+        if cand and cand not in declared_modules and cand.lower() not in _SV_KEYWORDS:
+            return cand
+    return ""
+
+
+def _build_clean_summary(
+    rule: str,
+    raw_msg: str,
+    signal: str,
+    declared_modules: set[str] | frozenset[str],
+) -> str:
+    upper = rule.upper()
+    if upper == "LATCH":
+        return f"Inferred latch on signal '{signal}'." if signal else "Inferred latch."
+    if upper == "MULTIDRIVEN":
+        return (
+            f"Multiple conflicting drivers on signal '{signal}'."
+            if signal
+            else "Multiple conflicting drivers detected."
+        )
+    if upper == "UNDRIVEN":
+        return f"Signal '{signal}' has no driver." if signal else "Undriven net or signal detected."
+    if upper == "DECLFILENAME":
+        cleaned_decl = _YOSYS_PROC_NOISE_RE.sub("", raw_msg).strip()
+        if cleaned_decl:
+            return cleaned_decl if cleaned_decl.endswith(".") else f"{cleaned_decl}."
+        return "Module declaration name does not match filename."
+    if upper == "COMB-LOOP":
+        return (
+            f"Combinational logic loop on signal '{signal}'."
+            if signal
+            else "Combinational logic loop detected."
+        )
+
+    cleaned = _VERILATOR_BOILERPLATE_RE.sub("", raw_msg)
+    cleaned = _YOSYS_PROC_NOISE_RE.sub("", cleaned)
+    for mod in declared_modules:
+        if mod:
+            cleaned = cleaned.replace(f"'{mod}.", "'").replace(f"\\{mod}.\\", "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(":;,")
+    if not cleaned:
+        return "HDL lint or elaboration check failed."
+    return cleaned if cleaned[-1] in ".?!" else f"{cleaned}."
+
+
+def _parse_verilator_findings(
+    verilator_out: str,
+    *,
+    verilator_failed: bool,
+    repo_root: Path,
+    target_path: Path,
+    display_rel: str,
+    declared_modules: set[str] | frozenset[str],
+    always_spans: Sequence[tuple[int, int]],
+    source_lines: Sequence[str],
+) -> list[LintFinding]:
+    if not verilator_failed and "%Error" not in verilator_out and "%Warning-" not in verilator_out:
+        return []
+
+    findings: list[LintFinding] = []
+    cur_header: dict[str, Any] | None = None
+    cur_snippet_lines: list[str] = []
+
+    def flush_current() -> None:
+        nonlocal cur_header, cur_snippet_lines
+        if cur_header is None:
+            cur_snippet_lines = []
+            return
+        rule = cur_header["rule"]
+        f_path = cur_header["file"]
+        line_no = cur_header["line"]
+        col_no = cur_header["col"]
+        sig = cur_header["signal"]
+        raw_msg = cur_header["msg"]
+
+        end_ln = _resolve_block_end_line(line_no, always_spans) if f_path == display_rel else None
+        norm_snip = _normalize_snippet_lines(cur_snippet_lines)
+        if not norm_snip and f_path == display_rel:
+            norm_snip = _synthesize_source_snippet(source_lines, line_no, col_no)
+
+        summary = _build_clean_summary(rule, raw_msg, sig, declared_modules)
+        fix_hint = _rule_default_fix_hint(rule)
+        findings.append(
+            LintFinding(
+                severity="ERROR",
+                rule=rule,
+                file=f_path,
+                line=line_no,
+                end_line=end_ln,
+                col=col_no,
+                signal=sig,
+                summary=common.strip_suggestion_blocks(summary),
+                fix_hint=common.strip_suggestion_blocks(fix_hint),
+                snippet=common.strip_suggestion_blocks(norm_snip),
+                tool="verilator",
+            )
+        )
+        cur_header = None
+        cur_snippet_lines = []
+
+    for raw_line in verilator_out.splitlines():
+        m_hdr = _VERILATOR_DIAG_HEADER_RE.match(raw_line.strip())
+        if m_hdr:
+            flush_current()
+            raw_code = m_hdr.group(2)
+            rest = m_hdr.group(3).strip()
+            if raw_code is None and rest.lower().startswith("exiting due to "):
+                continue
+
+            f_path = display_rel
+            line_no: int | None = None
+            col_no: int | None = None
+            msg = rest
+            m_loc = _VERILATOR_FILE_LOC_RE.match(rest)
+            if m_loc:
+                f_path = _normalize_reported_file(m_loc.group(1), repo_root, target_path, display_rel)
+                line_no = int(m_loc.group(2))
+                col_no = int(m_loc.group(3)) if m_loc.group(3) is not None else None
+                msg = m_loc.group(4).strip()
+
+            msg = _normalize_diagnostic_paths(msg, repo_root, target_path, display_rel)
+            if not msg or _VERILATOR_BOILERPLATE_RE.search(msg):
+                continue
+
+            rule = _normalize_verilator_rule(raw_code, msg)
+            sig = _extract_signal_from_message(msg, declared_modules)
+            cur_header = {
+                "rule": rule,
+                "file": f_path,
+                "line": line_no,
+                "col": col_no,
+                "signal": sig,
+                "msg": msg,
+            }
+            continue
+
+        if cur_header is None:
+            continue
+
+        if _VERILATOR_BOILERPLATE_RE.search(raw_line):
+            continue
+        if _VERILATOR_CONT_PADDING_RE.match(raw_line):
+            continue
+        m_snip = _VERILATOR_SNIPPET_LINE_RE.match(raw_line)
+        if m_snip:
+            cur_snippet_lines.append(m_snip.group(1))
+
+    flush_current()
+
+    if verilator_failed and not findings:
+        cleaned_out = _normalize_diagnostic_paths(verilator_out, repo_root, target_path, display_rel)
+        rule = _normalize_verilator_rule(None, cleaned_out)
+        sig = _extract_signal_from_message(cleaned_out, declared_modules)
+        fallback_line = always_spans[0][0] if (rule == "LATCH" and always_spans) else None
+        findings.append(
+            LintFinding(
+                severity="ERROR",
+                rule=rule,
+                file=display_rel,
+                line=fallback_line,
+                end_line=_resolve_block_end_line(fallback_line, always_spans),
+                signal=sig,
+                summary=_build_clean_summary(rule, "", sig, declared_modules),
+                fix_hint=_rule_default_fix_hint(rule),
+                snippet=_synthesize_source_snippet(source_lines, fallback_line),
+                tool="verilator",
+            )
+        )
+
+    return findings
+
+
+def _parse_yosys_findings(
+    yosys_out: str,
+    *,
+    yosys_failed: bool,
+    explicit_latch: bool,
+    repo_root: Path,
+    target_path: Path,
+    display_rel: str,
+    declared_modules: set[str] | frozenset[str],
+    always_spans: Sequence[tuple[int, int]],
+    source_lines: Sequence[str],
+) -> list[LintFinding]:
+    if not yosys_failed:
+        return []
+
+    findings: list[LintFinding] = []
+    saw_specific_latch = False
+
+    for raw_line in yosys_out.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+
+        proc_line_match = _YOSYS_PROC_LINE_RE.search(stripped)
+        proc_line = int(proc_line_match.group(1)) if proc_line_match else None
+
+        m_latch = _YOSYS_LATCH_SIG_RE.search(stripped)
+        if m_latch:
+            saw_specific_latch = True
+            sig = _clean_signal_name(m_latch.group(1), declared_modules)
+            eff_line = proc_line if proc_line is not None else (always_spans[0][0] if always_spans else None)
+            findings.append(
+                LintFinding(
+                    severity="ERROR",
+                    rule="LATCH",
+                    file=display_rel,
+                    line=eff_line,
+                    end_line=_resolve_block_end_line(eff_line, always_spans),
+                    signal=sig,
+                    summary=_build_clean_summary("LATCH", "", sig, declared_modules),
+                    fix_hint=_rule_default_fix_hint("LATCH"),
+                    snippet=_synthesize_source_snippet(source_lines, eff_line),
+                    tool="yosys",
+                )
+            )
+            continue
+
+        m_multi = _YOSYS_MULTIDRIVEN_RE.search(stripped)
+        if m_multi:
+            sig = _clean_signal_name(m_multi.group(1), declared_modules)
+            findings.append(
+                LintFinding(
+                    severity="ERROR",
+                    rule="MULTIDRIVEN",
+                    file=display_rel,
+                    line=proc_line,
+                    signal=sig,
+                    summary=_build_clean_summary("MULTIDRIVEN", "", sig, declared_modules),
+                    fix_hint=_rule_default_fix_hint("MULTIDRIVEN"),
+                    snippet=_synthesize_source_snippet(source_lines, proc_line),
+                    tool="yosys",
+                )
+            )
+            continue
+
+        m_undrv = _YOSYS_UNDRIVEN_RE.search(stripped)
+        if m_undrv:
+            sig = _clean_signal_name(m_undrv.group(1), declared_modules)
+            findings.append(
+                LintFinding(
+                    severity="ERROR",
+                    rule="UNDRIVEN",
+                    file=display_rel,
+                    line=proc_line,
+                    signal=sig,
+                    summary=_build_clean_summary("UNDRIVEN", "", sig, declared_modules),
+                    fix_hint=_rule_default_fix_hint("UNDRIVEN"),
+                    snippet=_synthesize_source_snippet(source_lines, proc_line),
+                    tool="yosys",
+                )
+            )
+            continue
+
+        if "found logic loop" in stripped.lower():
+            findings.append(
+                LintFinding(
+                    severity="ERROR",
+                    rule="COMB-LOOP",
+                    file=display_rel,
+                    line=proc_line,
+                    summary="Combinational logic loop detected.",
+                    fix_hint=_rule_default_fix_hint("COMB-LOOP"),
+                    snippet=_synthesize_source_snippet(source_lines, proc_line),
+                    tool="yosys",
+                )
+            )
+            continue
+
+        if "Assertion failed: selection is not empty" in stripped:
+            continue
+
+        if re.match(r"^ERROR:\s*Found\s+\d+\s+problems?\s+in\s+'check\s+-assert'", stripped, re.IGNORECASE):
+            continue
+
+        m_ferr = _YOSYS_FILE_ERR_RE.match(stripped)
+        if m_ferr and "ERROR:" in stripped:
+            f_path = _normalize_reported_file(m_ferr.group(1), repo_root, target_path, display_rel)
+            err_ln = int(m_ferr.group(2))
+            clean_msg = _normalize_diagnostic_paths(m_ferr.group(3), repo_root, target_path, display_rel)
+            clean_msg = _YOSYS_PROC_NOISE_RE.sub("", clean_msg).strip()
+            rule = _normalize_verilator_rule(None, clean_msg)
+            findings.append(
+                LintFinding(
+                    severity="ERROR",
+                    rule=rule,
+                    file=f_path,
+                    line=err_ln,
+                    end_line=_resolve_block_end_line(err_ln, always_spans) if f_path == display_rel else None,
+                    summary=_build_clean_summary(rule, clean_msg, "", declared_modules),
+                    fix_hint=_rule_default_fix_hint(rule),
+                    snippet=_synthesize_source_snippet(source_lines, err_ln) if f_path == display_rel else "",
+                    tool="yosys",
+                )
+            )
+            continue
+
+    if not saw_specific_latch and not explicit_latch and "Assertion failed: selection is not empty" in yosys_out:
+        eff_line = always_spans[0][0] if always_spans else None
+        findings.append(
+            LintFinding(
+                severity="ERROR",
+                rule="LATCH",
+                file=display_rel,
+                line=eff_line,
+                end_line=_resolve_block_end_line(eff_line, always_spans),
+                signal="",
+                summary="Inferred latch.",
+                fix_hint=_rule_default_fix_hint("LATCH"),
+                snippet=_synthesize_source_snippet(source_lines, eff_line),
+                tool="yosys",
+            )
+        )
+
+    if not findings:
+        cleaned_out = _normalize_diagnostic_paths(yosys_out, repo_root, target_path, display_rel)
+        cleaned_out = _YOSYS_PROC_NOISE_RE.sub("", cleaned_out)
+        rule = _normalize_verilator_rule(None, cleaned_out)
+        err_lines = [
+            ln.split("ERROR:", 1)[1].strip()
+            for ln in cleaned_out.splitlines()
+            if "ERROR:" in ln and "Assertion failed: selection is not empty" not in ln
+        ]
+        raw_msg = err_lines[0] if err_lines else ""
+        eff_line = always_spans[0][0] if (rule == "LATCH" and always_spans) else None
+        findings.append(
+            LintFinding(
+                severity="ERROR",
+                rule=rule,
+                file=display_rel,
+                line=eff_line,
+                end_line=_resolve_block_end_line(eff_line, always_spans),
+                summary=_build_clean_summary(rule, raw_msg, "", declared_modules),
+                fix_hint=_rule_default_fix_hint(rule),
+                snippet=_synthesize_source_snippet(source_lines, eff_line),
+                tool="yosys",
+            )
+        )
+
+    return findings
+
+
+def _combine_tool_labels(tool_a: str, tool_b: str) -> str:
+    parts: set[str] = set()
+    for raw in (tool_a, tool_b):
+        for seg in raw.split("+"):
+            cleaned = seg.strip().lower()
+            if cleaned:
+                parts.add(cleaned)
+    if "verilator" in parts and "yosys" in parts:
+        return "verilator+yosys"
+    if "verilator" in parts:
+        return "verilator"
+    if "yosys" in parts:
+        return "yosys"
+    return tool_a or tool_b
+
+
+def _deduplicate_findings(findings: Sequence[LintFinding]) -> list[LintFinding]:
+    merged: list[LintFinding] = []
+    for cand in findings:
+        matched_idx: int | None = None
+        cand_sig = cand.signal.lower()
+        for idx, existing in enumerate(merged):
+            if existing.file != cand.file or existing.rule != cand.rule:
+                continue
+            ex_sig = existing.signal.lower()
+            if ex_sig == cand_sig or not ex_sig or not cand_sig:
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            merged.append(cand)
+            continue
+
+        prev = merged[matched_idx]
+        sig = prev.signal or cand.signal
+        summary = prev.summary if (prev.signal or not cand.signal) else cand.summary
+        line = prev.line if prev.line is not None else cand.line
+        end_line = prev.end_line if prev.end_line is not None else cand.end_line
+        if line is not None and end_line is not None and end_line <= line:
+            end_line = None
+        col = prev.col if prev.col is not None else cand.col
+        severity = "ERROR" if "ERROR" in (prev.severity.upper(), cand.severity.upper()) else prev.severity
+        merged[matched_idx] = LintFinding(
+            severity=severity,
+            rule=prev.rule,
+            file=prev.file,
+            line=line,
+            end_line=end_line,
+            col=col,
+            signal=sig,
+            summary=summary,
+            fix_hint=prev.fix_hint or cand.fix_hint,
+            snippet=prev.snippet or cand.snippet,
+            tool=_combine_tool_labels(prev.tool, cand.tool),
+        )
+    return merged
 
 
 def _resolve_git_branch(explicit_branch: str | None, repo_root: Path, offline_dry_run: bool) -> str:
@@ -1852,21 +2919,41 @@ def _collect_git_diff_text(base_ref: str, repo_root: Path) -> str:
     raise RuntimeError(f"Could not compute git diff against base ref '{base_ref}'")
 
 
-def lint_single_file(
+def _lint_single_file_structured(
     target_path: Path,
     display_rel: str,
+    repo_root: Path,
     hdl_ctx: RepoHDLContext,
     verilator_bin: str | None,
     yosys_bin: str | None,
     repo_module_ports: dict[str, dict[str, str]],
-) -> bool:
+) -> FileLintResult:
     try:
         raw_source = target_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        print(f"ERROR [READ]: {display_rel}: {exc}")
-        return False
+        return FileLintResult(
+            file=display_rel,
+            passed=False,
+            findings=(
+                LintFinding(
+                    severity="ERROR",
+                    rule="READ",
+                    file=display_rel,
+                    summary=f"Could not read source file ({exc}).",
+                    fix_hint="Verify file permissions and UTF-8 encoding.",
+                    tool="builtin",
+                ),
+            ),
+        )
 
+    source_lines = raw_source.splitlines()
+    tokens = tokenize_sv(raw_source)
+    always_spans = _extract_always_block_spans(tokens)
     stripped = strip_sv_comments(raw_source)
+    declared_modules = {m.group(1) for m in _MODULE_DECL_RE.finditer(stripped)}
+    if target_path.stem:
+        declared_modules.add(target_path.stem)
+
     has_module = bool(_MODULE_DECL_RE.search(stripped))
     has_package = bool(_PACKAGE_DECL_RE.search(stripped))
     explicit_latch = _ALWAYS_LATCH_RE.search(stripped) is not None
@@ -1905,74 +2992,601 @@ def lint_single_file(
         yosys_out = "\n".join(part for part in (y_proc.stdout, y_proc.stderr) if part).strip()
         yosys_failed = y_proc.returncode != 0
 
-    eda_failed = verilator_failed or yosys_failed
-    if eda_failed:
-        combined = f"{verilator_out}\n{yosys_out}"
-        latch_detected = (
-            "%Warning-LATCH" in verilator_out
-            or "%Error-LATCH" in verilator_out
-            or "Latch inferred for signal" in yosys_out
-            or (not explicit_latch and "Assertion failed: selection is not empty" in yosys_out)
-            or bool(re.search(r"\blatch\b", combined, re.IGNORECASE))
+    collected: list[LintFinding] = []
+    if verilator_failed or "%Error" in verilator_out or "%Warning-" in verilator_out:
+        collected.extend(
+            _parse_verilator_findings(
+                verilator_out,
+                verilator_failed=verilator_failed,
+                repo_root=repo_root,
+                target_path=target_path,
+                display_rel=display_rel,
+                declared_modules=declared_modules,
+                always_spans=always_spans,
+                source_lines=source_lines,
+            )
         )
 
-        if latch_detected:
-            sig = _extract_latch_signal(verilator_out, yosys_out)
-            sig_detail = f" on signal '{sig}'" if sig else ""
-            print(
-                f"ERROR [LATCH]: {display_rel}: Inferred latch{sig_detail}. "
-                "Assign all outputs across every combinational branch or use always_ff."
+    if yosys_failed:
+        collected.extend(
+            _parse_yosys_findings(
+                yosys_out,
+                yosys_failed=yosys_failed,
+                explicit_latch=explicit_latch,
+                repo_root=repo_root,
+                target_path=target_path,
+                display_rel=display_rel,
+                declared_modules=declared_modules,
+                always_spans=always_spans,
+                source_lines=source_lines,
             )
-        elif (
-            "multiple conflicting drivers" in yosys_out
-            or "%Warning-MULTIDRIVEN" in verilator_out
-            or bool(re.search(r"multiple\s+.*drivers|multidriven", combined, re.IGNORECASE))
-        ):
-            print(f"ERROR [MULTIDRIVEN]: {display_rel}: Multiple conflicting drivers detected.")
-        elif (
-            "used but has no driver" in yosys_out
-            or "%Warning-UNDRIVEN" in verilator_out
-            or bool(re.search(r"no\s+driver|undriven", combined, re.IGNORECASE))
-        ):
-            print(f"ERROR [UNDRIVEN]: {display_rel}: Undriven net or signal detected.")
-        elif "%Warning-DECLFILENAME" in verilator_out or "DECLFILENAME" in combined:
-            print(f"ERROR [DECLFILENAME]: {display_rel}: Module declaration name does not match filename.")
-        elif "found logic loop" in yosys_out or "%Warning-UNOPTFLAT" in verilator_out:
-            print(f"ERROR [COMB-LOOP]: {display_rel}: Combinational logic loop detected.")
-        else:
-            print(f"ERROR [LINT]: {display_rel}: HDL lint/elaboration check failed.")
-
-        if verilator_failed and verilator_out:
-            for line in verilator_out.splitlines()[:12]:
-                print(f"  [verilator] {line}")
-        if yosys_failed and yosys_out:
-            relevant = [
-                ln
-                for ln in yosys_out.splitlines()
-                if any(
-                    kw in ln
-                    for kw in ("Warning:", "ERROR:", "Latch inferred", "Assertion failed", "driver", "loop")
-                )
-            ]
-            for line in (relevant or yosys_out.splitlines()[-8:])[:12]:
-                print(f"  [yosys] {line}")
+        )
 
     builtin_failed = False
     if verilator_bin is None or yosys_bin is None:
-        builtin_errors = analyze_sv_file_builtin(
+        builtin_findings = _analyze_sv_file_builtin_findings(
             target_path,
             display_rel,
             raw_source,
             pkg_files,
             repo_module_ports,
         )
-        if builtin_errors:
+        if builtin_findings:
             builtin_failed = True
-            if not eda_failed:
-                for err_line in builtin_errors:
-                    print(err_line)
+            collected.extend(builtin_findings)
 
-    return not (eda_failed or builtin_failed)
+    deduped = _deduplicate_findings(collected)
+    passed = not (verilator_failed or yosys_failed or builtin_failed or bool(deduped))
+
+    clean_raw_v = _normalize_diagnostic_paths(verilator_out, repo_root, target_path, display_rel)
+    clean_raw_y = _normalize_diagnostic_paths(yosys_out, repo_root, target_path, display_rel)
+    return FileLintResult(
+        file=display_rel,
+        passed=passed,
+        findings=tuple(deduped),
+        raw_verilator=clean_raw_v,
+        raw_yosys=clean_raw_y,
+    )
+
+
+def _format_cli_finding_lines(finding: LintFinding) -> list[str]:
+    if not finding.file:
+        detail = f"{finding.summary} {finding.fix_hint}".strip()
+        return [f"{finding.severity} [{finding.rule}]: {detail}"]
+
+    if finding.line is not None and finding.col is not None:
+        loc = f":{finding.line}:{finding.col}: "
+    elif finding.line is not None:
+        loc = f":{finding.line}: "
+    else:
+        loc = ": "
+
+    detail = f"{finding.summary} {finding.fix_hint}".strip()
+    lines = [f"{finding.severity} [{finding.rule}]: {finding.file}{loc}{detail}"]
+    if finding.snippet:
+        for snip_ln in finding.snippet.splitlines():
+            lines.append(f"    {snip_ln}")
+    return lines
+
+
+def lint_single_file(
+    target_path: Path,
+    display_rel: str,
+    hdl_ctx: RepoHDLContext,
+    verilator_bin: str | None,
+    yosys_bin: str | None,
+    repo_module_ports: dict[str, dict[str, str]],
+) -> bool:
+    try:
+        inferred_root = target_path.resolve().parent
+    except OSError:
+        inferred_root = Path.cwd().resolve()
+    res = _lint_single_file_structured(
+        target_path=target_path,
+        display_rel=display_rel,
+        repo_root=inferred_root,
+        hdl_ctx=hdl_ctx,
+        verilator_bin=verilator_bin,
+        yosys_bin=yosys_bin,
+        repo_module_ports=repo_module_ports,
+    )
+    if not res.passed:
+        for finding in res.findings:
+            for out_line in _format_cli_finding_lines(finding):
+                print(out_line)
+    return res.passed
+
+
+def _build_policy_warnings(
+    config: common.TitanConfig,
+    *,
+    diff_stats: Sequence[DiffFileStats] | None = None,
+    branch: str = "",
+    created_at: datetime | None = None,
+    pr_title: str = "",
+) -> list[LintFinding]:
+    warnings: list[LintFinding] = []
+    clean_branch = branch.strip()
+    if clean_branch.startswith("refs/heads/"):
+        clean_branch = clean_branch[11:]
+    clean_title = pr_title.strip()
+    is_prototype = clean_branch.startswith("exp/") or ("[prototype]" in clean_title.lower())
+
+    if is_prototype and created_at is not None:
+        created_utc = (
+            created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=timezone.utc)
+        )
+        age_days = (datetime.now(timezone.utc) - created_utc).total_seconds() / 86400.0
+        if age_days > config.thresholds.prototype_ttl_days:
+            label = f"branch '{clean_branch}'" if clean_branch else f"PR '{clean_title}'"
+            warnings.append(
+                LintFinding(
+                    severity="WARNING",
+                    rule="PROTOTYPE-TTL",
+                    file="",
+                    summary=(
+                        f"Prototype {label} is {int(age_days)} days old, "
+                        f"exceeding prototype_ttl_days ({config.thresholds.prototype_ttl_days})."
+                    ),
+                    fix_hint="Convert this prototype into a justified architecture PR or retire the branch.",
+                    tool="policy",
+                )
+            )
+
+    if diff_stats is not None:
+        rtl_changed_lines = sum(
+            entry.changed_lines
+            for entry in diff_stats
+            if entry.effective_path and common.matches_globs(entry.effective_path, config.globs.rtl)
+        )
+        if rtl_changed_lines > config.thresholds.max_rtl_diff_lines:
+            warnings.append(
+                LintFinding(
+                    severity="WARNING",
+                    rule="SPLIT-PR",
+                    file="",
+                    summary=(
+                        f"RTL diff changes {rtl_changed_lines} lines, "
+                        f"exceeding max_rtl_diff_lines ({config.thresholds.max_rtl_diff_lines})."
+                    ),
+                    fix_hint=(
+                        "Split this PR across logical boundaries: (1) interfaces/packages, "
+                        "(2) leaf submodules, and (3) top-level interconnect wiring."
+                    ),
+                    tool="policy",
+                )
+            )
+
+    return warnings
+
+
+def evaluate_files_lint_report(
+    config: common.TitanConfig,
+    repo_root: Path,
+    rel_files: Sequence[str],
+    *,
+    diff_stats: Sequence[DiffFileStats] | None = None,
+    branch: str = "",
+    created_at: datetime | None = None,
+    pr_title: str = "",
+    require_eda: bool = False,
+) -> LintReport:
+    resolved_root = Path(repo_root).resolve()
+    verilator_bin = resolve_tool_binary(config.tools.verilator)
+    yosys_bin = resolve_tool_binary(config.tools.yosys)
+
+    missing_tools: list[str] = []
+    if verilator_bin is None:
+        missing_tools.append(config.tools.verilator)
+    if yosys_bin is None:
+        missing_tools.append(config.tools.yosys)
+
+    if require_eda and missing_tools:
+        raise FileNotFoundError(
+            f"ERROR [TOOL-MISSING]: Required EDA binary not found in PATH: {', '.join(missing_tools)}."
+        )
+
+    policy_warnings = _build_policy_warnings(
+        config,
+        diff_stats=diff_stats,
+        branch=branch,
+        created_at=created_at,
+        pr_title=pr_title,
+    )
+
+    candidate_targets: list[tuple[Path, str]] = []
+    seen_rel: set[str] = set()
+    for raw_file in rel_files:
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            continue
+        cand = Path(raw_file.strip())
+        if cand.is_absolute():
+            resolved_path = cand.resolve()
+        else:
+            root_cand = (resolved_root / cand).resolve()
+            cwd_cand = (Path.cwd() / cand).resolve()
+            resolved_path = root_cand if root_cand.is_file() else cwd_cand
+
+        if not resolved_path.is_file():
+            continue
+
+        try:
+            rel_posix = resolved_path.relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel_posix = resolved_path.name
+
+        if common.matches_globs(rel_posix, config.globs.rtl) and rel_posix not in seen_rel:
+            seen_rel.add(rel_posix)
+            candidate_targets.append((resolved_path, rel_posix))
+
+    if not candidate_targets:
+        return LintReport(
+            passed=True,
+            checked_files=(),
+            policy_warnings=tuple(policy_warnings),
+            file_results=(),
+            used_fallback_analyzer=False,
+            missing_eda_tools=tuple(missing_tools),
+        )
+
+    hdl_ctx = discover_repo_hdl_context(resolved_root, config.globs.rtl)
+    used_fallback = bool(missing_tools)
+    repo_module_ports = (
+        build_repo_module_ports_index(hdl_ctx.rtl_files) if used_fallback else {}
+    )
+
+    file_results: list[FileLintResult] = []
+    for target_path, rel_posix in candidate_targets:
+        file_results.append(
+            _lint_single_file_structured(
+                target_path=target_path,
+                display_rel=rel_posix,
+                repo_root=resolved_root,
+                hdl_ctx=hdl_ctx,
+                verilator_bin=verilator_bin,
+                yosys_bin=yosys_bin,
+                repo_module_ports=repo_module_ports,
+            )
+        )
+
+    passed = all(fr.passed for fr in file_results)
+    return LintReport(
+        passed=passed,
+        checked_files=tuple(rel for _, rel in candidate_targets),
+        policy_warnings=tuple(policy_warnings),
+        file_results=tuple(file_results),
+        used_fallback_analyzer=used_fallback,
+        missing_eda_tools=tuple(missing_tools),
+    )
+
+
+def render_cli_report(report: LintReport) -> str:
+    lines: list[str] = []
+    for pw in report.policy_warnings:
+        lines.extend(_format_cli_finding_lines(pw))
+
+    if not report.checked_files:
+        lines.append("PASS [NO-RTL-CHANGES]: Zero non-deleted RTL files matched configured globs.")
+        return "\n".join(lines)
+
+    if report.used_fallback_analyzer and report.missing_eda_tools:
+        lines.append(
+            f"NOTE [FALLBACK-LINT]: External binary {', '.join(report.missing_eda_tools)} not found in PATH; "
+            "running built-in SystemVerilog lint/proc/latch analyzer."
+        )
+
+    for fr in report.file_results:
+        if not fr.passed:
+            for finding in fr.findings:
+                lines.extend(_format_cli_finding_lines(finding))
+
+    if report.passed:
+        lines.append(
+            f"PASS [LINT-CLEAN]: {len(report.checked_files)} RTL file(s) passed lint and elaboration checks."
+        )
+    else:
+        failed_files = sum(1 for fr in report.file_results if not fr.passed)
+        lines.append(
+            f"FAIL [LINT-GATE]: {report.error_count} error(s) in {failed_files} of {len(report.checked_files)} RTL file(s)."
+        )
+    return "\n".join(lines)
+
+
+def _escape_gha_data(val: str) -> str:
+    return val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_gha_prop(val: str) -> str:
+    return (
+        val.replace("%", "%25")
+        .replace("\r", "%0D")
+        .replace("\n", "%0A")
+        .replace(":", "%3A")
+        .replace(",", "%2C")
+    )
+
+
+def render_github_annotations(report: LintReport) -> str:
+    out_lines: list[str] = []
+    for finding in report.all_findings:
+        level = "error" if finding.severity.upper() == "ERROR" else "warning"
+        props: list[str] = []
+        if finding.file:
+            props.append(f"file={_escape_gha_prop(finding.file)}")
+        if finding.line is not None and finding.line >= 1:
+            props.append(f"line={finding.line}")
+            if finding.end_line is not None and finding.end_line >= finding.line:
+                props.append(f"endLine={finding.end_line}")
+            if finding.col is not None and finding.col >= 1:
+                props.append(f"col={finding.col}")
+        props.append(f"title={_escape_gha_prop(f'RTL Lint [{finding.rule}]')}")
+        msg = f"{finding.summary} {finding.fix_hint}".strip()
+        out_lines.append(f"::{level} {','.join(props)}::{_escape_gha_data(msg)}")
+    return "\n".join(out_lines)
+
+
+def _escape_md_cell(val: str) -> str:
+    return common.strip_suggestion_blocks(val).replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+
+
+def _format_finding_location_cell(finding: LintFinding) -> str:
+    if not finding.file:
+        return "PR policy"
+    if finding.line is not None and finding.end_line is not None and finding.end_line > finding.line:
+        return f"`{finding.file}:{finding.line}-{finding.end_line}`"
+    if finding.line is not None:
+        return f"`{finding.file}:{finding.line}`"
+    return f"`{finding.file}`"
+
+
+def _format_finding_issue_cell(finding: LintFinding) -> str:
+    if finding.signal and finding.signal not in finding.summary:
+        return _escape_md_cell(f"`{finding.signal}`: {finding.summary}")
+    return _escape_md_cell(finding.summary)
+
+
+def render_step_summary_markdown(report: LintReport) -> str:
+    sections: list[str] = []
+    if not report.checked_files:
+        sections.append("### RTL Lint Gate: Passed (No RTL Changes)")
+        sections.append("Zero non-deleted RTL files matched configured globs.")
+    elif report.passed:
+        sections.append(
+            f"### RTL Lint Gate: Passed ({len(report.checked_files)} RTL file(s) checked)"
+        )
+    else:
+        sections.append(
+            f"### RTL Lint Gate: Failed ({report.error_count} error(s), "
+            f"{report.warning_count} warning(s) across {len(report.checked_files)} RTL file(s))"
+        )
+
+    findings = report.all_findings
+    if findings:
+        table_lines = [
+            "| Severity | Rule | File:Line | Signal / Issue | How to Fix |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for f in findings:
+            sev = _escape_md_cell(f.severity)
+            rule = f"`{_escape_md_cell(f.rule)}`"
+            loc = _format_finding_location_cell(f)
+            issue = _format_finding_issue_cell(f)
+            fix = _escape_md_cell(f.fix_hint)
+            table_lines.append(f"| {sev} | {rule} | {loc} | {issue} | {fix} |")
+        sections.append("\n".join(table_lines))
+
+    raw_chunks: list[str] = []
+    for fr in report.file_results:
+        if fr.raw_verilator.strip():
+            raw_chunks.append(f"[{fr.file} - verilator]\n{fr.raw_verilator.strip()}")
+        if fr.raw_yosys.strip():
+            raw_chunks.append(f"[{fr.file} - yosys]\n{fr.raw_yosys.strip()}")
+
+    raw_body = "\n\n".join(raw_chunks) if raw_chunks else "No external Verilator or Yosys log output."
+    safe_raw = common.strip_suggestion_blocks(raw_body).replace("```", "'''")
+    sections.append(
+        "<details><summary>Raw Verilator and Yosys output</summary>\n\n"
+        f"```text\n{safe_raw}\n```\n"
+        "</details>"
+    )
+    return "\n\n".join(sections) + "\n"
+
+
+def render_pr_lint_comment(report: LintReport, *, head_sha: str = "") -> str:
+    short_sha = head_sha.strip()[:7] if head_sha and head_sha.strip() else ""
+    sha_note = f" for commit `{short_sha}`" if short_sha else ""
+
+    lines: list[str] = [LINT_MARKER]
+    if report.passed:
+        checked = len(report.checked_files)
+        lines.append(
+            f"**RTL Lint Gate: Passed**{sha_note} ({checked} RTL file(s) clean)."
+        )
+        if report.policy_warnings:
+            lines.append("")
+            lines.append("| Severity | Rule | File:Line | Signal / Issue | How to Fix |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for pw in report.policy_warnings:
+                lines.append(
+                    f"| {_escape_md_cell(pw.severity)} | `{_escape_md_cell(pw.rule)}` | "
+                    f"{_format_finding_location_cell(pw)} | {_format_finding_issue_cell(pw)} | "
+                    f"{_escape_md_cell(pw.fix_hint)} |"
+                )
+        return common.strip_suggestion_blocks("\n".join(lines)).strip()
+
+    lines.append(
+        f"**RTL Lint Gate: Failed**{sha_note} "
+        f"({report.error_count} error(s), {report.warning_count} warning(s) across {len(report.checked_files)} RTL file(s))."
+    )
+    lines.append("")
+    lines.append("| Severity | Rule | File:Line | Signal / Issue | How to Fix |")
+    lines.append("| --- | --- | --- | --- | --- |")
+    for f in report.all_findings:
+        lines.append(
+            f"| {_escape_md_cell(f.severity)} | `{_escape_md_cell(f.rule)}` | "
+            f"{_format_finding_location_cell(f)} | {_format_finding_issue_cell(f)} | "
+            f"{_escape_md_cell(f.fix_hint)} |"
+        )
+
+    snippets_shown = 0
+    for f in report.all_findings:
+        if f.severity.upper() == "ERROR" and f.snippet and snippets_shown < 3:
+            loc_hdr = f"{f.file}:{f.line}" if (f.file and f.line) else f.file
+            safe_snip = common.strip_suggestion_blocks(f.snippet).replace("```", "'''")
+            lines.append("")
+            lines.append(f"`{loc_hdr}` (`{f.rule}`):")
+            lines.append(f"```text\n{safe_snip}\n```")
+            snippets_shown += 1
+
+    return common.strip_suggestion_blocks("\n".join(lines)).strip()
+
+
+class _GitHubHTTPError(RuntimeError):
+    def __init__(self, method: str, path: str, status_code: int, response_body: str) -> None:
+        self.method = method
+        self.path = path
+        self.status_code = status_code
+        self.response_body = response_body
+        super().__init__(f"GitHub API {method} {path} failed ({status_code}): {response_body}")
+
+
+def _github_api_request(
+    method: str,
+    path: str,
+    token: str,
+    *,
+    payload: dict[str, Any] | None = None,
+    accept: str = "application/vnd.github+json",
+    api_base: str = "https://api.github.com",
+) -> Any:
+    url = f"{api_base.rstrip('/')}/{path.lstrip('/')}"
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": accept,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "PortableHardwareWorkflowKit/1.0",
+    }
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw_text = resp.read().decode("utf-8", errors="replace")
+            if accept == "application/vnd.github.v3.diff":
+                return raw_text
+            return json.loads(raw_text) if raw_text.strip() else None
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        clean_err = common.scrub_secrets(err_body, extra_literals=[token] if token else ())
+        raise _GitHubHTTPError(method, path, exc.code, clean_err) from exc
+    except urllib.error.URLError as exc:
+        clean_reason = common.scrub_secrets(str(exc.reason), extra_literals=[token] if token else ())
+        raise RuntimeError(f"GitHub API {method} {path} connection error: {clean_reason}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"GitHub API {method} {path} returned invalid JSON") from exc
+
+
+def _extract_comment_id_and_body(entry: Any) -> tuple[int | None, str]:
+    if isinstance(entry, Mapping):
+        raw_id = entry.get("id", entry.get("comment_id"))
+        raw_body = entry.get("body", "")
+        return (_optional_int(raw_id), str(raw_body or ""))
+    raw_id = getattr(entry, "comment_id", getattr(entry, "id", None))
+    raw_body = getattr(entry, "body", "")
+    return (_optional_int(raw_id), str(raw_body or ""))
+
+
+def sync_pr_lint_comment(
+    repo_slug: str,
+    pr_number: int,
+    report: LintReport,
+    token: str,
+    *,
+    head_sha: str = "",
+    existing_comments: Sequence[Any] | None = None,
+    api_base: str = "https://api.github.com",
+) -> str:
+    cleaned_slug = repo_slug.strip().strip("/")
+    if "/" not in cleaned_slug:
+        raise ValueError(f"Invalid repository slug: {repo_slug!r}")
+    owner, repo_name = cleaned_slug.split("/", 1)
+
+    comments_list: Sequence[Any]
+    if existing_comments is None:
+        base_path = f"/repos/{owner}/{repo_name}/issues/{pr_number}/comments?per_page=100"
+        batch = _github_api_request("GET", base_path, token, api_base=api_base)
+        fetched: list[Any] = list(batch) if isinstance(batch, list) else []
+        page = 2
+        while isinstance(batch, list) and len(batch) == 100 and page <= 10:
+            batch = _github_api_request(
+                "GET",
+                f"{base_path}&page={page}",
+                token,
+                api_base=api_base,
+            )
+            if isinstance(batch, list):
+                fetched.extend(batch)
+            page += 1
+        comments_list = fetched
+    else:
+        comments_list = existing_comments
+
+    latest_id: int | None = None
+    latest_body: str | None = None
+    for item in comments_list:
+        cid, cbody = _extract_comment_id_and_body(item)
+        if LINT_MARKER in cbody:
+            latest_id = cid
+            latest_body = cbody
+
+    if report.passed and latest_body is None:
+        return "noop"
+
+    desired_body = render_pr_lint_comment(report, head_sha=head_sha)
+    if latest_body is not None and latest_body.strip() == desired_body.strip():
+        return "unchanged"
+
+    if latest_body is not None and latest_id is not None:
+        try:
+            _github_api_request(
+                "PATCH",
+                f"/repos/{owner}/{repo_name}/issues/comments/{latest_id}",
+                token,
+                payload={"body": desired_body},
+                api_base=api_base,
+            )
+            return "updated"
+        except _GitHubHTTPError as exc:
+            if exc.status_code not in {403, 404}:
+                raise
+        except RuntimeError as exc:
+            if "(403)" not in str(exc) and "(404)" not in str(exc):
+                raise
+
+    _github_api_request(
+        "POST",
+        f"/repos/{owner}/{repo_name}/issues/{pr_number}/comments",
+        token,
+        payload={"body": desired_body},
+        api_base=api_base,
+    )
+    return "created"
+
+
+def _write_step_summaries(report: LintReport, summary_out: str | None, *, dry_run: bool) -> None:
+    env_summary = os.environ.get("GITHUB_STEP_SUMMARY", "").strip() if not dry_run else ""
+    if not summary_out and not env_summary:
+        return
+    summary_md = render_step_summary_markdown(report)
+    if summary_out:
+        common.atomic_write_text(Path(summary_out), summary_md)
+    if env_summary:
+        env_path = Path(env_summary)
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        with env_path.open("a", encoding="utf-8") as fh:
+            fh.write(summary_md)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1996,6 +3610,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="ISO-8601 timestamp when the branch or PR was created.",
     )
     parser.add_argument("--pr-title", default=None, help="Pull request title (checks [prototype] tag).")
+    parser.add_argument("--json-out", default=None, help="Write structured LintReport JSON to path.")
+    parser.add_argument("--report-in", default=None, help="Load precomputed LintReport JSON from path.")
+    parser.add_argument("--summary-out", default=None, help="Write Markdown step summary to path.")
+    parser.add_argument(
+        "--sync-pr-comment",
+        action="store_true",
+        help="Create or update sticky <!-- titan-lint --> PR comment.",
+    )
+    parser.add_argument("--repo", default=None, help="GitHub repository slug (<owner>/<repo>).")
+    parser.add_argument("--pr-number", type=int, default=None, help="Pull request number.")
+    parser.add_argument("--head-sha", default="", help="Pull request head commit SHA.")
     parser.add_argument(
         "--require-eda",
         action="store_true",
@@ -2014,9 +3639,92 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_pr_comment_sync_cli(
+    args: argparse.Namespace,
+    report: LintReport,
+    repo_root: Path | None,
+) -> int:
+    offline = bool(args.dry_run or args.local)
+    repo_slug = common.resolve_repo_slug(args.repo, repo_root)
+    if not repo_slug or args.pr_number is None or args.pr_number <= 0:
+        print(
+            "ERROR [INVALID-ARGS]: --sync-pr-comment requires --repo <owner/repo> and --pr-number <int>.",
+            file=sys.stderr,
+        )
+        return 2
+    if offline:
+        print(
+            f"[DRY-RUN] Would sync sticky PR lint comment on {repo_slug}#{args.pr_number} "
+            f"(passed={report.passed}, errors={report.error_count}, warnings={report.warning_count})."
+        )
+        return 0
+
+    token = common.resolve_github_token_for_repo(repo_slug, offline=False, fallback_env=True)
+    if not token:
+        print(
+            "ERROR [AUTH]: Missing GitHub token for --sync-pr-comment "
+            "(set GITHUB_TOKEN, GH_TOKEN, or TITAN_APP_ID + TITAN_APP_PRIVATE_KEY).",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        action = sync_pr_lint_comment(
+            repo_slug,
+            int(args.pr_number),
+            report,
+            token,
+            head_sha=str(args.head_sha or ""),
+        )
+    except Exception as exc:
+        clean_err = common.scrub_secrets(str(exc), extra_literals=[token])
+        print(f"ERROR [GITHUB-API]: {clean_err}", file=sys.stderr)
+        return 1
+
+    print(f"SYNC [LINT-COMMENT]: {action} on {repo_slug}#{args.pr_number}.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.report_in is not None:
+        report_path = Path(args.report_in)
+        if not report_path.is_file():
+            print(f"ERROR [INVALID-ARGS]: Report file not found: {args.report_in}", file=sys.stderr)
+            return 2
+        try:
+            raw_report = json.loads(report_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_report, Mapping):
+                raise ValueError("Report root must be a JSON object")
+            loaded_report = LintReport.from_dict(raw_report)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"ERROR [INVALID-ARGS]: Invalid lint report JSON in {args.report_in}: {exc}", file=sys.stderr)
+            return 2
+
+        if args.json_out:
+            common.atomic_write_text(
+                Path(args.json_out),
+                json.dumps(loaded_report.to_dict(), indent=2) + "\n",
+            )
+        _write_step_summaries(loaded_report, args.summary_out, dry_run=bool(args.dry_run))
+
+        if args.sync_pr_comment:
+            inferred_root: Path | None = None
+            try:
+                cfg_opt = common.load_config(args.config)
+                inferred_root = cfg_opt.repo_root
+            except Exception:
+                inferred_root = None
+            return _run_pr_comment_sync_cli(args, loaded_report, inferred_root)
+
+        print(render_cli_report(loaded_report))
+        if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true" and not args.dry_run:
+            ann = render_github_annotations(loaded_report)
+            if ann:
+                print(ann)
+        return 0 if loaded_report.passed else 1
 
     try:
         config = common.load_config(args.config)
@@ -2044,7 +3752,6 @@ def main(argv: list[str] | None = None) -> int:
 
     branch = _resolve_git_branch(args.branch, repo_root, offline_dry_run=bool(args.dry_run))
     pr_title = (args.pr_title if args.pr_title is not None else os.environ.get("TITAN_PR_TITLE", "")).strip()
-    is_prototype = branch.startswith("exp/") or ("[prototype]" in pr_title.lower())
 
     try:
         created_at = _resolve_branch_created_at(
@@ -2056,16 +3763,6 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"ERROR [INVALID-ARGS]: Invalid --branch-created-at timestamp: {exc}", file=sys.stderr)
         return 2
-
-    if is_prototype and created_at is not None:
-        age_days = (datetime.now(timezone.utc) - created_at).total_seconds() / 86400.0
-        if age_days > config.thresholds.prototype_ttl_days:
-            label = f"branch '{branch}'" if branch else f"PR '{pr_title}'"
-            print(
-                f"WARNING [PROTOTYPE-TTL]: Prototype {label} is {int(age_days)} days old, "
-                f"exceeding prototype_ttl_days ({config.thresholds.prototype_ttl_days}). "
-                "Convert this prototype into a justified architecture PR or retire the branch."
-            )
 
     diff_stats: list[DiffFileStats] | None = None
     if args.diff_file is not None:
@@ -2096,19 +3793,13 @@ def main(argv: list[str] | None = None) -> int:
         else:
             diff_stats = []
 
-    if diff_stats is not None:
-        rtl_changed_lines = sum(
-            entry.changed_lines
-            for entry in diff_stats
-            if entry.effective_path and common.matches_globs(entry.effective_path, config.globs.rtl)
-        )
-        if rtl_changed_lines > config.thresholds.max_rtl_diff_lines:
-            print(
-                f"WARNING [SPLIT-PR]: RTL diff changes {rtl_changed_lines} lines, "
-                f"exceeding max_rtl_diff_lines ({config.thresholds.max_rtl_diff_lines}). "
-                "Split this PR across logical boundaries: (1) interfaces/packages, "
-                "(2) leaf submodules, and (3) top-level interconnect wiring."
-            )
+    policy_warnings = _build_policy_warnings(
+        config,
+        diff_stats=diff_stats,
+        branch=branch,
+        created_at=created_at,
+        pr_title=pr_title,
+    )
 
     candidate_targets: list[tuple[Path, str]] = []
     seen_rel: set[str] = set()
@@ -2148,13 +3839,30 @@ def main(argv: list[str] | None = None) -> int:
             seen_rel.add(rel_posix)
             candidate_targets.append((resolved_path, rel_posix))
 
-    if not candidate_targets:
-        print("PASS [NO-RTL-CHANGES]: Zero non-deleted RTL files matched configured globs.")
-        return 0
-
-    hdl_ctx = discover_repo_hdl_context(repo_root, config.globs.rtl)
-
     if args.dry_run:
+        for pw in policy_warnings:
+            for out_ln in _format_cli_finding_lines(pw):
+                print(out_ln)
+        if not candidate_targets:
+            dry_report = LintReport(
+                passed=True,
+                checked_files=(),
+                policy_warnings=tuple(policy_warnings),
+            )
+            if args.json_out:
+                common.atomic_write_text(
+                    Path(args.json_out),
+                    json.dumps(dry_report.to_dict(), indent=2) + "\n",
+                )
+            _write_step_summaries(dry_report, args.summary_out, dry_run=True)
+            if args.sync_pr_comment:
+                sync_rc = _run_pr_comment_sync_cli(args, dry_report, repo_root)
+                if sync_rc != 0:
+                    return sync_rc
+            print("PASS [NO-RTL-CHANGES]: Zero non-deleted RTL files matched configured globs.")
+            return 0
+
+        hdl_ctx = discover_repo_hdl_context(repo_root, config.globs.rtl)
         for target_path, rel_posix in candidate_targets:
             inc_dirs = [target_path.parent, *hdl_ctx.include_dirs]
             lib_dirs = [target_path.parent, *hdl_ctx.library_dirs]
@@ -2162,44 +3870,55 @@ def main(argv: list[str] | None = None) -> int:
             y_cmd = build_yosys_command(config.tools.yosys, Path(rel_posix), inc_dirs, [])
             print(f"[DRY-RUN] Verilator: {' '.join(shlex.quote(tok) for tok in v_cmd)}")
             print(f"[DRY-RUN] Yosys:     {' '.join(shlex.quote(tok) for tok in y_cmd)}")
+
+        dry_report = LintReport(
+            passed=True,
+            checked_files=tuple(rel for _, rel in candidate_targets),
+            policy_warnings=tuple(policy_warnings),
+        )
+        if args.json_out:
+            common.atomic_write_text(
+                Path(args.json_out),
+                json.dumps(dry_report.to_dict(), indent=2) + "\n",
+            )
+        _write_step_summaries(dry_report, args.summary_out, dry_run=True)
+        if args.sync_pr_comment:
+            sync_rc = _run_pr_comment_sync_cli(args, dry_report, repo_root)
+            if sync_rc != 0:
+                return sync_rc
         print(f"PASS [DRY-RUN]: Planned lint checks for {len(candidate_targets)} RTL file(s).")
         return 0
 
-    missing_optional: list[str] = []
-    if verilator_bin is None:
-        missing_optional.append(config.tools.verilator)
-    if yosys_bin is None:
-        missing_optional.append(config.tools.yosys)
-    if missing_optional:
-        print(
-            f"NOTE [FALLBACK-LINT]: External binary {', '.join(missing_optional)} not found in PATH; "
-            "running built-in SystemVerilog lint/proc/latch analyzer."
-        )
-
-    repo_module_ports = (
-        build_repo_module_ports_index(hdl_ctx.rtl_files)
-        if (verilator_bin is None or yosys_bin is None)
-        else {}
+    report = evaluate_files_lint_report(
+        config,
+        repo_root,
+        [ str(target_path) if not target_path.is_relative_to(repo_root) else rel_posix for target_path, rel_posix in candidate_targets ],
+        diff_stats=diff_stats,
+        branch=branch,
+        created_at=created_at,
+        pr_title=pr_title,
+        require_eda=bool(args.require_eda),
     )
 
-    all_passed = True
-    for target_path, rel_posix in candidate_targets:
-        ok = lint_single_file(
-            target_path,
-            rel_posix,
-            hdl_ctx,
-            verilator_bin,
-            yosys_bin,
-            repo_module_ports,
+    if args.json_out:
+        common.atomic_write_text(
+            Path(args.json_out),
+            json.dumps(report.to_dict(), indent=2) + "\n",
         )
-        if not ok:
-            all_passed = False
+    _write_step_summaries(report, args.summary_out, dry_run=False)
 
-    if not all_passed:
-        return 1
+    print(render_cli_report(report))
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        ann = render_github_annotations(report)
+        if ann:
+            print(ann)
 
-    print(f"PASS [LINT-CLEAN]: {len(candidate_targets)} RTL file(s) passed lint and elaboration checks.")
-    return 0
+    if args.sync_pr_comment:
+        sync_rc = _run_pr_comment_sync_cli(args, report, repo_root)
+        if sync_rc != 0:
+            return sync_rc
+
+    return 0 if report.passed else 1
 
 
 if __name__ == "__main__":

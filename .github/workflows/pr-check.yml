@@ -5,6 +5,8 @@ on:
     types: [opened, synchronize, reopened, edited]
   issue_comment:
     types: [created]
+  pull_request_review_comment:
+    types: [created]
 
 permissions:
   contents: read
@@ -18,9 +20,15 @@ jobs:
     if: >-
       github.event_name == 'pull_request' ||
       (
-        github.event.issue.pull_request != null &&
+        (
+          (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ||
+          github.event_name == 'pull_request_review_comment'
+        ) &&
         github.event.comment.user.type != 'Bot' &&
-        !contains(github.event.comment.body, '<!-- titan-socratic -->')
+        !contains(github.event.comment.body, '<!-- titan-socratic -->') &&
+        !contains(github.event.comment.body, '<!-- titan-lint -->') &&
+        !contains(github.event.comment.body, '<!-- titan-review -->') &&
+        !contains(github.event.comment.body, '<!-- titan-finding:')
       )
     steps:
       - name: Resolve pull request metadata
@@ -119,7 +127,16 @@ jobs:
             --base "origin/${BASE_REF}" \
             --branch "${HEAD_REF}" \
             --branch-created-at "${CREATED_AT}" \
-            --pr-title "${PR_TITLE}"
+            --pr-title "${PR_TITLE}" \
+            --json-out /tmp/titan_lint_report.json
+
+      - name: Upload structured RTL lint report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: titan-lint-report
+          path: /tmp/titan_lint_report.json
+          if-no-files-found: ignore
 
   socratic-and-dv-gate:
     name: socratic-and-dv-gate
@@ -130,15 +147,22 @@ jobs:
       pull-requests: write
       issues: write
       statuses: write
+      checks: write
     if: >-
       always() &&
       (needs.lint-gate.result == 'success' || needs.lint-gate.result == 'failure') &&
       (
         github.event_name == 'pull_request' ||
         (
-          github.event.issue.pull_request != null &&
+          (
+            (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ||
+            github.event_name == 'pull_request_review_comment'
+          ) &&
           github.event.comment.user.type != 'Bot' &&
-          !contains(github.event.comment.body, '<!-- titan-socratic -->')
+          !contains(github.event.comment.body, '<!-- titan-socratic -->') &&
+          !contains(github.event.comment.body, '<!-- titan-lint -->') &&
+          !contains(github.event.comment.body, '<!-- titan-review -->') &&
+          !contains(github.event.comment.body, '<!-- titan-finding:')
         )
       )
     steps:
@@ -222,10 +246,42 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install -r .titan/requirements.txt
 
+      - name: Download structured RTL lint report
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: titan-lint-report
+          path: /tmp/titan-lint-artifact
+
+      - name: Sync sticky RTL lint comment
+        if: always()
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TITAN_APP_ID: ${{ secrets.TITAN_APP_ID }}
+          TITAN_APP_PRIVATE_KEY: ${{ secrets.TITAN_APP_PRIVATE_KEY }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr_meta.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.pr_meta.outputs.head_sha }}
+        run: |
+          if [ -f /tmp/titan-lint-artifact/titan_lint_report.json ]; then
+            python3 .titan/scripts/lint_gate.py \
+              --report-in /tmp/titan-lint-artifact/titan_lint_report.json \
+              --sync-pr-comment \
+              --repo "${REPO}" \
+              --pr-number "${PR_NUMBER}" \
+              --head-sha "${HEAD_SHA}" || true
+          fi
+
       - name: Run Socratic gatekeeper and Two-Key DV verification
         id: gate_exec
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TITAN_APP_ID: ${{ secrets.TITAN_APP_ID }}
+          TITAN_APP_PRIVATE_KEY: ${{ secrets.TITAN_APP_PRIVATE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           LINT_RESULT: ${{ needs.lint-gate.result }}
           REPO: ${{ github.repository }}
@@ -267,6 +323,13 @@ jobs:
               --dv-pr-author "${PR_AUTHOR}"
             TWO_KEY_RC=$?
             if [ "${TWO_KEY_RC}" -ne 0 ]; then
+              if [ -n "${TITAN_APP_ID:-}" ]; then
+                APP_TOK="$(python3 .titan/scripts/common.py --print-github-token --repo "${REPO}" 2>/dev/null || true)"
+                if [ -n "${APP_TOK}" ]; then
+                  export GH_TOKEN="${APP_TOK}"
+                  export GITHUB_TOKEN="${APP_TOK}"
+                fi
+              fi
               gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
                 -f state="failure" \
                 -f context="socratic-and-dv-gate" \
@@ -274,6 +337,14 @@ jobs:
               exit 1
             fi
             exit 0
+          fi
+
+          if [ -n "${TITAN_APP_ID:-}" ]; then
+            APP_TOK="$(python3 .titan/scripts/common.py --print-github-token --repo "${REPO}" 2>/dev/null || true)"
+            if [ -n "${APP_TOK}" ]; then
+              export GH_TOKEN="${APP_TOK}"
+              export GITHUB_TOKEN="${APP_TOK}"
+            fi
           fi
 
           python3 .titan/scripts/socratic_review.py \
@@ -285,14 +356,25 @@ jobs:
             --branch-created-at "${CREATED_AT}" \
             --pr-title "${PR_TITLE}" \
             --pr-body "${PR_BODY}" \
+            --include-review-comments \
+            --no-post \
             --json-out /tmp/socratic_result.json \
             --gate
           SOCRATIC_RC=$?
 
           DISMISSALS_PATH="$(python3 -c 'import json; cfg=json.load(open(".titan/config.json")); print(cfg.get("paths", {}).get("dismissals", ".titan/dismissals.jsonl"))')"
           if [ "${SAME_REPO}" = "true" ] && [ -n "$(git status --porcelain -- "${DISMISSALS_PATH}")" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            GIT_BOT_NAME="github-actions[bot]"
+            GIT_BOT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+            if [ -n "${TITAN_APP_ID:-}" ]; then
+              GIT_ID_JSON="$(python3 .titan/scripts/common.py --print-git-identity --repo "${REPO}" 2>/dev/null || true)"
+              if [ -n "${GIT_ID_JSON}" ]; then
+                GIT_BOT_NAME="$(GIT_ID_JSON="${GIT_ID_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["GIT_ID_JSON"]).get("name") or "github-actions[bot]")' 2>/dev/null || echo "github-actions[bot]")"
+                GIT_BOT_EMAIL="$(GIT_ID_JSON="${GIT_ID_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["GIT_ID_JSON"]).get("email") or "41898282+github-actions[bot]@users.noreply.github.com")' 2>/dev/null || echo "41898282+github-actions[bot]@users.noreply.github.com")"
+              fi
+            fi
+            git config user.name "${GIT_BOT_NAME}"
+            git config user.email "${GIT_BOT_EMAIL}"
             git add "${DISMISSALS_PATH}"
             git commit -m "chore(workflow): record !dismiss override for PR #${PR_NUMBER}"
             if git push origin "HEAD:${HEAD_REF}"; then
@@ -308,14 +390,36 @@ jobs:
             fi
           fi
 
-          python3 .titan/scripts/dv_handoff.py \
-            --check-two-key \
-            --repo "${REPO}" \
-            --pr-number "${PR_NUMBER}" \
-            --pr-title "${PR_TITLE}" \
-            --pr-body "${PR_BODY}" \
-            --dv-pr-author "${PR_AUTHOR}"
+          TWO_KEY_OUT="$(
+            python3 .titan/scripts/dv_handoff.py \
+              --check-two-key \
+              --repo "${REPO}" \
+              --pr-number "${PR_NUMBER}" \
+              --pr-title "${PR_TITLE}" \
+              --pr-body "${PR_BODY}" \
+              --dv-pr-author "${PR_AUTHOR}" 2>&1
+          )"
           TWO_KEY_RC=$?
+          printf '%s\n' "${TWO_KEY_OUT}"
+
+          TWO_KEY_FLAGS=()
+          if [ "${TWO_KEY_RC}" -ne 0 ]; then
+            TWO_KEY_FLAGS+=(--two-key-is-dv-pr --two-key-failed)
+          elif ! printf '%s\n' "${TWO_KEY_OUT}" | grep -Fq "PASS [NO-DV-ISSUE]"; then
+            TWO_KEY_FLAGS+=(--two-key-is-dv-pr)
+          fi
+
+          python3 .titan/scripts/socratic_review.py \
+            --repo "${REPO}" \
+            --diff-file /tmp/pr_changes.diff \
+            --pr-number "${PR_NUMBER}" \
+            --author "${PR_AUTHOR}" \
+            --head-sha "${HEAD_SHA}" \
+            --report-in /tmp/socratic_result.json \
+            --include-review-comments \
+            --post-review \
+            --lint-report /tmp/titan-lint-artifact/titan_lint_report.json \
+            ${TWO_KEY_FLAGS[@]+"${TWO_KEY_FLAGS[@]}"} || true
 
           FINAL_STATE="success"
           FINAL_DESC="Socratic review and Two-Key DV checks passed."

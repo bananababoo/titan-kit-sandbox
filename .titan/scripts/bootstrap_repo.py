@@ -585,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         print(format_dry_run_plan(plan))
         return 0
 
-    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    token = common.resolve_github_token_for_repo(repo_slug, offline=offline)
     if not token:
         print(
             "ERROR: GITHUB_TOKEN (or GH_TOKEN) is required for live execution. Re-run with --dry-run to preview.",

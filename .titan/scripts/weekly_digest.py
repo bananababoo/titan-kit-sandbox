@@ -114,17 +114,40 @@ def _is_pr_approved_from_reviews(reviews: Any) -> bool:
     if not isinstance(reviews, list):
         return False
     decisive: dict[str, str] = {}
+    bot_blocking: set[str] = set()
     for idx, rev in enumerate(reviews):
         if not isinstance(rev, dict):
             continue
         rev_state = str(rev.get("state") or "").strip().upper()
-        if rev_state not in {"APPROVED", "CHANGES_REQUESTED"}:
+        if rev_state not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
             continue
         user_obj = rev.get("user") if isinstance(rev.get("user"), dict) else {}
         reviewer = str(user_obj.get("login") or rev.get("author") or f"reviewer-{idx}").strip().lower()
-        if reviewer:
+        if not reviewer:
+            continue
+        user_type = str(user_obj.get("type") or rev.get("user_type") or "").strip().lower()
+        is_bot = bool(
+            rev.get("is_bot") is True
+            or user_type == "bot"
+            or reviewer.endswith("[bot]")
+            or reviewer in {"github-actions", "github-actions[bot]"}
+        )
+        if is_bot:
+            if rev_state == "CHANGES_REQUESTED":
+                bot_blocking.add(reviewer)
+            elif rev_state in {"APPROVED", "DISMISSED"}:
+                bot_blocking.discard(reviewer)
+            continue
+        if rev_state == "DISMISSED":
+            decisive.pop(reviewer, None)
+        else:
             decisive[reviewer] = rev_state
-    return bool(decisive) and ("APPROVED" in decisive.values()) and ("CHANGES_REQUESTED" not in decisive.values())
+    return (
+        bool(decisive)
+        and ("APPROVED" in decisive.values())
+        and ("CHANGES_REQUESTED" not in decisive.values())
+        and not bot_blocking
+    )
 
 
 def _extract_labels(raw_labels: Any) -> list[str]:
@@ -455,8 +478,8 @@ def load_digest_inputs(
                     if isinstance(item, dict):
                         raw_dismissals.append(item)
     elif not offline:
-        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
         resolved_slug = common.resolve_repo_slug(repo_slug, repo_root=repo_root)
+        token = common.resolve_github_token_for_repo(resolved_slug, offline=offline)
         if token and resolved_slug:
             owner, repo_name = resolved_slug.split("/", 1)
             branches_resp = _github_get_paginated_json(f"/repos/{owner}/{repo_name}/branches?per_page=100", token)

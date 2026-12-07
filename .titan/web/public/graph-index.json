@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "generated_at": "2026-12-07T03:28:27Z",
-  "project_name": "TITAN Sandbox",
+  "generated_at": "2026-12-06T19:21:45Z",
+  "project_name": "Project TITAN",
   "target_milestone": "TITAN-0 Q4 2027",
   "llm_model": "gemini-2.5-flash",
   "subsystems": [
@@ -18,12 +18,12 @@
       "kind": "milestone",
       "label": "TITAN-0 Q4 2027",
       "subsystem": null,
-      "status_halo": "blue",
+      "status_halo": "red",
       "superseded": false,
       "superseded_by": null,
-      "downstream_count": 8,
-      "summary": "Target milestone TITAN-0 Q4 2027 for TITAN Sandbox across 6 subsystems and 1 ADR(s).",
-      "quantitative_rationale": "Aggregates 6 subsystems, 1 architectural decisions, and 1 hardware/software blocks.",
+      "downstream_count": 20,
+      "summary": "Target milestone TITAN-0 Q4 2027 for Project TITAN across 6 subsystems and 7 ADR(s).",
+      "quantitative_rationale": "Aggregates 6 subsystems, 7 architectural decisions, and 7 hardware/software blocks.",
       "files": [],
       "dv_status": null,
       "onboarding_qa": []
@@ -33,10 +33,10 @@
       "kind": "subsystem",
       "label": "Compute / PEs",
       "subsystem": "Compute / PEs",
-      "status_halo": "blue",
+      "status_halo": "green",
       "superseded": false,
       "superseded_by": null,
-      "downstream_count": 2,
+      "downstream_count": 10,
       "summary": "Compute / PEs subsystem (1 active ADR(s)): ADR-0001 Registered 16x16 systolic PE MAC pipeline.",
       "quantitative_rationale": "Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
       "files": [
@@ -94,7 +94,7 @@
             "acc_q"
           ],
           "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
-          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Assert async active-low rst_n clears prod_q, acc_q, and valid_out_q within 1 cycle during active valid_in.",
           "source_adr": "ADR-0001"
         },
         {
@@ -117,79 +117,82 @@
       "kind": "subsystem",
       "label": "Memory / Buffers",
       "subsystem": "Memory / Buffers",
-      "status_halo": "green",
+      "status_halo": "blue",
       "superseded": false,
       "superseded_by": null,
-      "downstream_count": 0,
-      "summary": "Memory / Buffers subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
-      "quantitative_rationale": "Awaiting initial architectural decision record for Memory / Buffers.",
-      "files": [],
+      "downstream_count": 8,
+      "summary": "Memory / Buffers subsystem (1 active ADR(s)): ADR-0002 Banked double-buffered 64 KiB SRAM scratchpad.",
+      "quantitative_rationale": "Partition the 64 KiB local tile store into 8 single-port 1RW SRAM banks of 8 KiB each (1024 entries x 64 bits), split logically into two 32 KiB ping-pong halves. At 500 MHz, 4 active compute banks deliver 256 bits/cycle (16 INT16 operands/cycle, 16 GB/s) while the remaining 4 banks absorb 128-bit DMA refills concurrently with zero dual-port SRAM area overhead.",
+      "files": [
+        "blocks/memory/sram_scratchpad.sv",
+        "verif/memory/test_sram_scratchpad.py"
+      ],
       "dv_status": null,
       "onboarding_qa": [
         {
           "id": "subsystem-memory-buffers-q1",
-          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does sram_scratchpad use in ADR-0002, and what operating bound does that choice guarantee?",
           "expected_concepts": [
-            "2-stage",
-            "32-bit",
-            "40-bit",
-            "8 guard bits"
+            "64 KiB",
+            "8 KiB",
+            "1024 entries",
+            "64 bits"
           ],
-          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
-          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0002 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0002 specifies: Partition the 64 KiB local tile store into 8 single-port 1RW SRAM banks of 8 KiB each (1024 entries x 64 bits), split logically into two 32 KiB ping-pong halves. At 500 MHz, 4 active compute banks deliver 256 bits/cycle (16 INT16 operands/cycle, 16 GB/s) while the remaining 4 banks absorb 128-bit DMA refills concurrently with zero dual-port SRAM area overhead.",
+          "source_adr": "ADR-0002"
         },
         {
           "id": "subsystem-memory-buffers-q2",
-          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "question": "Which microarchitectural alternative did ADR-0002 reject for sram_scratchpad, and what measured timing, area, or utilization cost ruled it out?",
           "expected_concepts": [
-            "40-bit",
-            "16x16",
-            "2.0 ns",
-            "310 ps"
+            "64 KiB",
+            "dual-port",
+            "scratchpad",
+            "ADR-0002"
           ],
-          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
-          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Name the rejected architecture in ADR-0002 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0002 rejected alternatives: We rejected true dual-port 1R1W SRAM macros because foundry bitcell area increased by 1.85x and leakage power rose by 42% for identical 64 KiB capacity. We also rejected an unbanked single-buffer scratchpad because DMA refill stalls reduced sustained GEMM utilization from 94% to 58%.",
+          "source_adr": "ADR-0002"
         },
         {
           "id": "subsystem-memory-buffers-q3",
-          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "question": "How must sram_scratchpad behave under reset assertion and stall or boundary corner cases in ADR-0002?",
           "expected_concepts": [
             "1 cycle",
-            "rst_n",
-            "prod_q",
-            "acc_q"
+            "swap_req",
+            "active_half_q",
+            "drain_done"
           ],
-          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
-          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Specify which state registers or handshake signals in sram_scratchpad must clear or stall cleanly per ADR-0002.",
+          "reference_answer": "ADR-0002 corner cases: Synchronous bank-swap swap_req must only toggle active_half_q when both compute drain drain_done and DMA fill fill_done assert in the same epoch, preventing read-during-write hazards. Asserting rst_n mid-refill must clear bank arbitration grants, fill_busy_q, and skid-buffer valid_q within 1 cycle without corrupting the opposite ping-pong pointer, and same-bank simultaneous debug and DMA requests must stall DMA cleanly via dma_ready_out.",
+          "source_adr": "ADR-0002"
         },
         {
           "id": "subsystem-memory-buffers-q4",
-          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "question": "Who is eligible to sign off DV-0002 for sram_scratchpad under the Two-Key DV rule, and what primary Break-This check must pass?",
           "expected_concepts": [
-            "1 cycle",
-            "rst_n",
-            "prod_q",
-            "acc_q"
+            "swap_req",
+            "active_half_q",
+            "drain_done",
+            "fill_done"
           ],
-          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
-          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "State why carol-mem cannot close DV-0002 and name the directed verification stimulus from ADR-0002.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than carol-mem must sign off DV-0002. Verify swap_req toggles active_half_q only when drain_done and fill_done coincide.",
+          "source_adr": "ADR-0002"
         },
         {
           "id": "subsystem-memory-buffers-q5",
-          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "question": "What role does sram_scratchpad serve within the Memory / Buffers subsystem for TITAN-0 Q4 2027 in ADR-0002?",
           "expected_concepts": [
-            "16x16",
-            "16-bit",
-            "pe_mac",
-            "systolic"
+            "16-lane",
+            "sram_scratchpad",
+            "systolic",
+            "TITAN-0 Q4 2027"
           ],
-          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
-          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary sram_scratchpad connects in ADR-0002.",
+          "reference_answer": "ADR-0002 context: sram_scratchpad supplies continuous operand tiles to the 16-lane systolic array defined in ADR-0001 without stalling compute during DMA refill phases for TITAN-0 Q4 2027.",
+          "source_adr": "ADR-0002"
         }
       ]
     },
@@ -198,79 +201,82 @@
       "kind": "subsystem",
       "label": "Control / Command",
       "subsystem": "Control / Command",
-      "status_halo": "green",
+      "status_halo": "red",
       "superseded": false,
       "superseded_by": null,
-      "downstream_count": 0,
-      "summary": "Control / Command subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
-      "quantitative_rationale": "Awaiting initial architectural decision record for Control / Command.",
-      "files": [],
+      "downstream_count": 6,
+      "summary": "Control / Command subsystem (1 active ADR(s)): ADR-0003 Credit-scheduled tile command sequencer FSM.",
+      "quantitative_rationale": "Use a 6-state hardware command FSM paired with a 16-entry descriptor queue and 4-bit saturating-protected credit counters (load_cred_q, exec_cred_q, store_cred_q, max 8 credits each). Tracking up to 8 in-flight tiles hides 12-cycle command dispatch overhead and keeps systolic array issue bubbles to 1 cycle per 256-cycle tile (<0.4% overhead) at 500 MHz.",
+      "files": [
+        "blocks/control/cmd_sequencer.sv",
+        "verif/control/test_cmd_sequencer.py"
+      ],
       "dv_status": null,
       "onboarding_qa": [
         {
           "id": "subsystem-control-command-q1",
-          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does cmd_sequencer use in ADR-0003, and what operating bound does that choice guarantee?",
           "expected_concepts": [
-            "2-stage",
-            "32-bit",
-            "40-bit",
-            "8 guard bits"
+            "4-bit",
+            "8 credits",
+            "12-cycle",
+            "1 cycle"
           ],
-          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
-          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0003 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0003 specifies: Use a 6-state hardware command FSM paired with a 16-entry descriptor queue and 4-bit saturating-protected credit counters (load_cred_q, exec_cred_q, store_cred_q, max 8 credits each). Tracking up to 8 in-flight tiles hides 12-cycle command dispatch overhead and keeps systolic array issue bubbles to 1 cycle per 256-cycle tile (<0.4% overhead) at 500 MHz.",
+          "source_adr": "ADR-0003"
         },
         {
           "id": "subsystem-control-command-q2",
-          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "question": "Which microarchitectural alternative did ADR-0003 reject for cmd_sequencer, and what measured timing, area, or utilization cost ruled it out?",
           "expected_concepts": [
-            "40-bit",
-            "16x16",
-            "2.0 ns",
-            "310 ps"
+            "180 cycles",
+            "64x64",
+            "scoreboarding",
+            "ADR-0003"
           ],
-          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
-          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Name the rejected architecture in ADR-0003 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0003 rejected alternatives: We rejected software-polled MMIO doorbells per tile because host interrupt round-trip latency exceeded 180 cycles and starved back-to-back 64x64 tiles. We also ruled out an out-of-order scoreboarding controller because hazard CAM logic added 4,200 flip-flops with zero throughput gain on deterministic static schedules.",
+          "source_adr": "ADR-0003"
         },
         {
           "id": "subsystem-control-command-q3",
-          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "question": "How must cmd_sequencer behave under reset assertion and stall or boundary corner cases in ADR-0003?",
           "expected_concepts": [
-            "1 cycle",
-            "rst_n",
-            "prod_q",
-            "acc_q"
+            "4'd2",
+            "cred_inc",
+            "cred_dec",
+            "exec_cred_q"
           ],
-          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
-          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Specify which state registers or handshake signals in cmd_sequencer must clear or stall cleanly per ADR-0003.",
+          "reference_answer": "ADR-0003 corner cases: Simultaneous cred_inc (tile release) and cred_dec (tile issue) in the same clock cycle must leave exec_cred_q net-unchanged rather than losing a credit. Asserting rst_n or abort_tile mid-sequence must reset all three credit counters to initial capacity (4'd2 ping-pong slots) and flush cmd_fifo_valid_q, and zero-credit starvation must deassert cmd_issue_valid without head-of-line deadlock on status CSR reads.",
+          "source_adr": "ADR-0003"
         },
         {
           "id": "subsystem-control-command-q4",
-          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "question": "Who is eligible to sign off DV-0003 for cmd_sequencer under the Two-Key DV rule, and what primary Break-This check must pass?",
           "expected_concepts": [
-            "1 cycle",
-            "rst_n",
-            "prod_q",
-            "acc_q"
+            "cred_inc",
+            "cred_dec",
+            "Two-Key",
+            "dave-ctrl"
           ],
-          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
-          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "State why dave-ctrl cannot close DV-0003 and name the directed verification stimulus from ADR-0003.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than dave-ctrl must sign off DV-0003. Drive simultaneous cred_inc and cred_dec under steady-state tile traffic.",
+          "source_adr": "ADR-0003"
         },
         {
           "id": "subsystem-control-command-q5",
-          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "question": "What role does cmd_sequencer serve within the Control / Command subsystem for TITAN-0 Q4 2027 in ADR-0003?",
           "expected_concepts": [
-            "16x16",
-            "16-bit",
-            "pe_mac",
-            "systolic"
+            "cmd_sequencer",
+            "ping-pong",
+            "TITAN-0 Q4 2027",
+            "ADR-0003"
           ],
-          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
-          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary cmd_sequencer connects in ADR-0003.",
+          "reference_answer": "ADR-0003 context: cmd_sequencer decodes tile load, compute, and store commands and coordinates ping-pong buffer lifetimes against ADR-0002 for TITAN-0 Q4 2027.",
+          "source_adr": "ADR-0003"
         }
       ]
     },
@@ -279,79 +285,84 @@
       "kind": "subsystem",
       "label": "Interconnect",
       "subsystem": "Interconnect",
-      "status_halo": "green",
+      "status_halo": "amber",
       "superseded": false,
       "superseded_by": null,
-      "downstream_count": 0,
-      "summary": "Interconnect subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
-      "quantitative_rationale": "Awaiting initial architectural decision record for Interconnect.",
-      "files": [],
+      "downstream_count": 4,
+      "summary": "Interconnect subsystem (1 active ADR(s)): ADR-0007 4x4 wormhole credit-based crossbar router.",
+      "quantitative_rationale": "Replace the single shared ring with a non-blocking 4x4 128-bit wormhole crossbar router featuring 2 virtual channels (request VC0, response VC1) and 4-flit skid input buffers per port. At 500 MHz, the 4x4 crossbar delivers 32.0 GB/s aggregate bisection bandwidth (4x ADR-0004's 8.0 GB/s) with 2-cycle cut-through latency while fitting inside 0.088 mm2 post-synthesis area.",
+      "files": [
+        "blocks/interconnect/ring_arbiter.sv",
+        "verif/interconnect/test_ring_arbiter.py",
+        "blocks/interconnect/noc_credit_router.sv",
+        "verif/interconnect/test_noc_credit_router.py"
+      ],
       "dv_status": null,
       "onboarding_qa": [
         {
           "id": "subsystem-interconnect-q1",
-          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does noc_credit_router use in ADR-0007, and what operating bound does that choice guarantee?",
           "expected_concepts": [
-            "2-stage",
-            "32-bit",
-            "40-bit",
-            "8 guard bits"
+            "4x4",
+            "128-bit",
+            "4-flit",
+            "500 MHz"
           ],
-          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
-          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0007 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0007 specifies: Replace the single shared ring with a non-blocking 4x4 128-bit wormhole crossbar router featuring 2 virtual channels (request VC0, response VC1) and 4-flit skid input buffers per port. At 500 MHz, the 4x4 crossbar delivers 32.0 GB/s aggregate bisection bandwidth (4x ADR-0004's 8.0 GB/s) with 2-cycle cut-through latency while fitting inside 0.088 mm2 post-synthesis area.",
+          "source_adr": "ADR-0007"
         },
         {
           "id": "subsystem-interconnect-q2",
-          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "question": "Which microarchitectural alternative did ADR-0007 reject for noc_credit_router, and what measured timing, area, or utilization cost ruled it out?",
           "expected_concepts": [
-            "40-bit",
-            "16x16",
-            "2.0 ns",
-            "310 ps"
+            "32-flit",
+            "4-flit",
+            "cut-through",
+            "wormhole"
           ],
-          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
-          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Name the rejected architecture in ADR-0007 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0007 rejected alternatives: We superseded the single-channel ring in ADR-0004 because concurrent read/write traffic suffered head-of-line blocking at 52% utilization. We also rejected virtual-cut-through buffering (full 32-flit packet buffers per port) because buffer flip-flop area grew by 3.6x compared to 4-flit wormhole skid queues.",
+          "source_adr": "ADR-0007"
         },
         {
           "id": "subsystem-interconnect-q3",
-          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "question": "How must noc_credit_router behave under reset assertion and stall or boundary corner cases in ADR-0007?",
           "expected_concepts": [
-            "1 cycle",
+            "3'd4",
             "rst_n",
-            "prod_q",
-            "acc_q"
+            "vc_credit_cnt_q",
+            "deadlock"
           ],
-          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
-          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Specify which state registers or handshake signals in noc_credit_router must clear or stall cleanly per ADR-0007.",
+          "reference_answer": "ADR-0007 corner cases: Strict VC separation (DMA requests on VC0, SRAM responses on VC1) must be enforced at injection ports to prevent request-response protocol deadlock under all-to-all traffic. Asserting rst_n during multi-flit wormhole packet traversal must release locked output port grants, clear vc_credit_cnt_q to 3'd4, and drop tail flits cleanly without stranding downstream routers.",
+          "source_adr": "ADR-0007"
         },
         {
           "id": "subsystem-interconnect-q4",
-          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "question": "Who is eligible to sign off DV-0007 for noc_credit_router under the Two-Key DV rule, and what primary Break-This check must pass?",
           "expected_concepts": [
-            "1 cycle",
-            "rst_n",
-            "prod_q",
-            "acc_q"
+            "4x4",
+            "000 cycles",
+            "Two-Key",
+            "deadlock"
           ],
-          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
-          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "State why erin-noc cannot close DV-0007 and name the directed verification stimulus from ADR-0007.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than erin-noc must sign off DV-0007. Drive 4x4 all-to-all traffic with requests on VC0 and responses on VC1 for 10,000 cycles without deadlock.",
+          "source_adr": "ADR-0007"
         },
         {
           "id": "subsystem-interconnect-q5",
-          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "question": "What role does noc_credit_router serve within the Interconnect subsystem for TITAN-0 Q4 2027 in ADR-0007?",
           "expected_concepts": [
-            "16x16",
-            "16-bit",
-            "pe_mac",
-            "systolic"
+            "noc_credit_router",
+            "Interconnect",
+            "TITAN-0 Q4 2027",
+            "ADR-0007"
           ],
-          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
-          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary noc_credit_router connects in ADR-0007.",
+          "reference_answer": "ADR-0007 context: noc_credit_router supersedes ADR-0004 in the Interconnect subsystem to eliminate shared-ring contention when streaming concurrent DMA loads and tile writebacks for TITAN-0 Q4 2027.",
+          "source_adr": "ADR-0007"
         }
       ]
     },
@@ -360,79 +371,80 @@
       "kind": "subsystem",
       "label": "Compiler / Runtime",
       "subsystem": "Compiler / Runtime",
-      "status_halo": "green",
+      "status_halo": "blue",
       "superseded": false,
       "superseded_by": null,
-      "downstream_count": 0,
-      "summary": "Compiler / Runtime subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
-      "quantitative_rationale": "Awaiting initial architectural decision record for Compiler / Runtime.",
-      "files": [],
+      "downstream_count": 4,
+      "summary": "Compiler / Runtime subsystem (1 active ADR(s)): ADR-0005 Fixed-width 128-bit static tile descriptor ISA.",
+      "quantitative_rationale": "Encode every DMA load, systolic compute, activation quantize, and writeback operation as an aligned 128-bit (16-byte) fixed-width descriptor containing a 4-bit opcode, 4-bit dependency mask, 24-bit base address, 16-bit stride, and 16-bit tile dimensions (M, N, K up to 256). Fixed 128-bit alignment matches single-beat interconnect width so hardware decodes 1 descriptor/cycle with zero variable-length alignment shifters.",
+      "files": [
+        "blocks/compiler/descriptor_codegen.py",
+        "verif/compiler/test_descriptor_codegen.py"
+      ],
       "dv_status": null,
       "onboarding_qa": [
         {
           "id": "subsystem-compiler-runtime-q1",
-          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does descriptor_codegen use in ADR-0005, and what operating bound does that choice guarantee?",
           "expected_concepts": [
-            "2-stage",
-            "32-bit",
-            "40-bit",
-            "8 guard bits"
+            "128-bit",
+            "16-byte",
+            "4-bit",
+            "24-bit"
           ],
-          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
-          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0005 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0005 specifies: Encode every DMA load, systolic compute, activation quantize, and writeback operation as an aligned 128-bit (16-byte) fixed-width descriptor containing a 4-bit opcode, 4-bit dependency mask, 24-bit base address, 16-bit stride, and 16-bit tile dimensions (M, N, K up to 256). Fixed 128-bit alignment matches single-beat interconnect width so hardware decodes 1 descriptor/cycle with zero variable-length alignment shifters.",
+          "source_adr": "ADR-0005"
         },
         {
           "id": "subsystem-compiler-runtime-q2",
-          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "question": "Which microarchitectural alternative did ADR-0005 reject for descriptor_codegen, and what measured timing, area, or utilization cost ruled it out?",
           "expected_concepts": [
-            "40-bit",
-            "16x16",
-            "2.0 ns",
-            "310 ps"
+            "96-bit",
+            "3-stage",
+            "ADR-0005"
           ],
-          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
-          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Name the rejected architecture in ADR-0005 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0005 rejected alternatives: We rejected variable-length 32/64/96-bit byte-packed instructions because cross-cacheline fetch alignment required a 3-stage barrel shifter and stalled issue on unaligned branch targets. We also rejected host-side runtime microcode expansion because descriptor ring memory footprint grew by 3.4x on 12-layer transformer blocks.",
+          "source_adr": "ADR-0005"
         },
         {
           "id": "subsystem-compiler-runtime-q3",
-          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "question": "How must descriptor_codegen behave under reset assertion and stall or boundary corner cases in ADR-0005?",
           "expected_concepts": [
-            "1 cycle",
-            "rst_n",
-            "prod_q",
-            "acc_q"
+            "dep_mask",
+            "overflow",
+            "reset",
+            "ADR-0005"
           ],
-          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
-          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Specify which state registers or handshake signals in descriptor_codegen must clear or stall cleanly per ADR-0005.",
+          "reference_answer": "ADR-0005 corner cases: The compiler emitter and hardware decoder must reject M == 0, N == 0, or K > 256 descriptors with an explicit bounds error before hardware accumulator overflow can occur. Dependency mask bits (dep_mask[3:0]) must clear on pipeline abort or soft reset so subsequent kernel launches never inherit stale completion flags.",
+          "source_adr": "ADR-0005"
         },
         {
           "id": "subsystem-compiler-runtime-q4",
-          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "question": "Who is eligible to sign off DV-0005 for descriptor_codegen under the Two-Key DV rule, and what primary Break-This check must pass?",
           "expected_concepts": [
-            "1 cycle",
-            "rst_n",
-            "prod_q",
-            "acc_q"
+            "Two-Key",
+            "grace-comp",
+            "DV-0005"
           ],
-          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
-          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "State why grace-comp cannot close DV-0005 and name the directed verification stimulus from ADR-0005.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than grace-comp must sign off DV-0005. Verify M == 0, N == 0, and K == 257 descriptors raise deterministic bounds errors.",
+          "source_adr": "ADR-0005"
         },
         {
           "id": "subsystem-compiler-runtime-q5",
-          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "question": "What role does descriptor_codegen serve within the Compiler / Runtime subsystem for TITAN-0 Q4 2027 in ADR-0005?",
           "expected_concepts": [
-            "16x16",
-            "16-bit",
-            "pe_mac",
-            "systolic"
+            "descriptor_codegen",
+            "Compiler / Runtime",
+            "TITAN-0 Q4 2027",
+            "ADR-0005"
           ],
-          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
-          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary descriptor_codegen connects in ADR-0005.",
+          "reference_answer": "ADR-0005 context: descriptor_codegen lowers tiled tensor graphs in the Compiler / Runtime subsystem into binary command packets consumed directly by the hardware sequencer in ADR-0003 for TITAN-0 Q4 2027.",
+          "source_adr": "ADR-0005"
         }
       ]
     },
@@ -444,76 +456,78 @@
       "status_halo": "green",
       "superseded": false,
       "superseded_by": null,
-      "downstream_count": 0,
-      "summary": "Workloads subsystem targeting TITAN-0 Q4 2027 (0 active ADRs recorded).",
-      "quantitative_rationale": "Awaiting initial architectural decision record for Workloads.",
-      "files": [],
+      "downstream_count": 2,
+      "summary": "Workloads subsystem (1 active ADR(s)): ADR-0006 Tiled INT16 GEMM and attention golden workload suite.",
+      "quantitative_rationale": "Standardize three canonical golden workloads: 64x64x256 dense INT16 GEMM, 128x64 causal multi-head attention score projection, and 17x19x33 prime-dimension tail padding, using exact 40-bit two's-complement integer accumulation and deterministic round-to-nearest-even requantization to 16 bits. Executing all three suites completes in under 45 seconds in RTL co-simulation (184,320 MAC operations total) with 0-ULP mismatch tolerance against hardware outputs.",
+      "files": [
+        "blocks/workloads/gemm_tile_harness.py",
+        "verif/workloads/test_gemm_tile_harness.py"
+      ],
       "dv_status": null,
       "onboarding_qa": [
         {
           "id": "subsystem-workloads-q1",
-          "question": "What quantitative bitwidth, capacity, or pipeline sizing does pe_mac use in ADR-0001, and what operating bound does that choice guarantee?",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does gemm_tile_harness use in ADR-0006, and what operating bound does that choice guarantee?",
           "expected_concepts": [
-            "2-stage",
-            "32-bit",
-            "40-bit",
-            "8 guard bits"
+            "64x64x256",
+            "128x64",
+            "17x19x33",
+            "40-bit"
           ],
-          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0001 and state what breaks if it is reduced.",
-          "reference_answer": "ADR-0001 specifies: Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0006 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0006 specifies: Standardize three canonical golden workloads: 64x64x256 dense INT16 GEMM, 128x64 causal multi-head attention score projection, and 17x19x33 prime-dimension tail padding, using exact 40-bit two's-complement integer accumulation and deterministic round-to-nearest-even requantization to 16 bits. Executing all three suites completes in under 45 seconds in RTL co-simulation (184,320 MAC operations total) with 0-ULP mismatch tolerance against hardware outputs.",
+          "source_adr": "ADR-0006"
         },
         {
           "id": "subsystem-workloads-q2",
-          "question": "Which microarchitectural alternative did ADR-0001 reject for pe_mac, and what measured timing, area, or utilization cost ruled it out?",
+          "question": "Which microarchitectural alternative did ADR-0006 reject for gemm_tile_harness, and what measured timing, area, or utilization cost ruled it out?",
           "expected_concepts": [
-            "40-bit",
-            "16x16",
-            "2.0 ns",
-            "310 ps"
+            "clear_acc",
+            "ADR-0006",
+            "rejected"
           ],
-          "follow_up_prompt": "Name the rejected architecture in ADR-0001 and state the quantitative penalty it incurred.",
-          "reference_answer": "ADR-0001 rejected alternatives: We rejected a single-cycle combinational multiply-accumulate datapath because the 40-bit carry-propagate adder in series with the 16x16 multiplier exceeded the 2.0 ns clock budget by 310 ps. We also ruled out truncating intermediate products to 24 bits due to >1.4 dB SQNR loss on attention projections.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Name the rejected architecture in ADR-0006 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0006 rejected alternatives: We rejected IEEE FP32 approximate reference comparison with 1e-3 relative tolerance because floating-point rounding masked off-by-one clear_acc and saturation boundary bugs in hardware. We also rejected multi-million-cycle full-model traces in per-PR CI because Verilator simulation exceeded 25 minutes per commit.",
+          "source_adr": "ADR-0006"
         },
         {
           "id": "subsystem-workloads-q3",
-          "question": "How must pe_mac behave under reset assertion and stall or boundary corner cases in ADR-0001?",
+          "question": "How must gemm_tile_harness behave under reset assertion and stall or boundary corner cases in ADR-0006?",
           "expected_concepts": [
-            "1 cycle",
-            "rst_n",
-            "prod_q",
-            "acc_q"
+            "17x19x33",
+            "40-bit",
+            "zero-pad",
+            "scratchpad"
           ],
-          "follow_up_prompt": "Specify which state registers or handshake signals in pe_mac must clear or stall cleanly per ADR-0001.",
-          "reference_answer": "ADR-0001 corner cases: Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Specify which state registers or handshake signals in gemm_tile_harness must clear or stall cleanly per ADR-0006.",
+          "reference_answer": "ADR-0006 corner cases: Non-multiple-of-16 tail tiles (17x19x33) must zero-pad out-of-bounds lanes so masked boundary elements contribute exact 0 to the 40-bit accumulator. Back-to-back workload launches with mid-run soft reset between suite 1 and suite 2 must produce bit-identical digests regardless of residual scratchpad contents from the prior run.",
+          "source_adr": "ADR-0006"
         },
         {
           "id": "subsystem-workloads-q4",
-          "question": "Who is eligible to sign off DV-0001 for pe_mac under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "question": "Who is eligible to sign off DV-0006 for gemm_tile_harness under the Two-Key DV rule, and what primary Break-This check must pass?",
           "expected_concepts": [
-            "1 cycle",
-            "rst_n",
-            "prod_q",
-            "acc_q"
+            "64x64x256",
+            "0-ULP",
+            "40-bit",
+            "Two-Key"
           ],
-          "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
-          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "State why henry-wl cannot close DV-0006 and name the directed verification stimulus from ADR-0006.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than henry-wl must sign off DV-0006. Execute 64x64x256 INT16 GEMM and confirm 0-ULP match against 40-bit accumulator hardware model.",
+          "source_adr": "ADR-0006"
         },
         {
           "id": "subsystem-workloads-q5",
-          "question": "What role does pe_mac serve within the Compute / PEs subsystem for TITAN-0 Q4 2027 in ADR-0001?",
+          "question": "What role does gemm_tile_harness serve within the Workloads subsystem for TITAN-0 Q4 2027 in ADR-0006?",
           "expected_concepts": [
-            "16x16",
-            "16-bit",
-            "pe_mac",
-            "systolic"
+            "gemm_tile_harness",
+            "Workloads",
+            "TITAN-0 Q4 2027",
+            "ADR-0006"
           ],
-          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary pe_mac connects in ADR-0001.",
-          "reference_answer": "ADR-0001 context: pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
-          "source_adr": "ADR-0001"
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary gemm_tile_harness connects in ADR-0006.",
+          "reference_answer": "ADR-0006 context: gemm_tile_harness provides bit-accurate INT16/INT40 golden reference kernels and descriptor traces in the Workloads subsystem, validating end-to-end schedules emitted by ADR-0005 toward TITAN-0 Q4 2027 tape-out sign-off.",
+          "source_adr": "ADR-0006"
         }
       ]
     },
@@ -522,10 +536,10 @@
       "kind": "adr",
       "label": "ADR-0001: Registered 16x16 systolic PE MAC pipeline",
       "subsystem": "Compute / PEs",
-      "status_halo": "blue",
+      "status_halo": "green",
       "superseded": false,
       "superseded_by": null,
-      "downstream_count": 1,
+      "downstream_count": 9,
       "summary": "pe_mac forms the inner processing element of the 16x16 INT16 systolic array in the Compute / PEs subsystem for TITAN-0 Q4 2027. Each lane multiplies signed 16-bit activations and weights every cycle while streaming partial sums downstream.",
       "quantitative_rationale": "Implement a 2-stage registered pipeline with a 32-bit signed product register (prod_q) and a 40-bit signed accumulator (acc_q). Allocating 8 guard bits above the 32-bit product allows 256 consecutive MAC accumulations without two's-complement wraparound while meeting the 2.0 ns (500 MHz) clock period with 190 ps setup slack.",
       "files": [
@@ -534,13 +548,21 @@
       ],
       "dv_status": {
         "dv_id": "DV-0001",
-        "issue_state": "needs-dv",
+        "issue_state": "dv-verified",
         "rtl_author": "alice-rtl",
-        "verified_by": null,
+        "verified_by": "bob-dv",
         "checklist": [
           {
-            "text": "Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
-            "done": false
+            "text": "Assert async active-low rst_n clears prod_q, acc_q, and valid_out_q within 1 cycle during active valid_in.",
+            "done": true
+          },
+          {
+            "text": "Drive 256 consecutive maximum negative INT16 beats (-32768 * -32768) to verify 40-bit guard boundary.",
+            "done": true
+          },
+          {
+            "text": "Toggle ready_in stall every cycle to confirm zero dropped or double-counted MAC beats.",
+            "done": true
           }
         ]
       },
@@ -594,7 +616,7 @@
             "acc_q"
           ],
           "follow_up_prompt": "State why alice-rtl cannot close DV-0001 and name the directed verification stimulus from ADR-0001.",
-          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than alice-rtl must sign off DV-0001. Assert async active-low rst_n clears prod_q, acc_q, and valid_out_q within 1 cycle during active valid_in.",
           "source_adr": "ADR-0001"
         },
         {
@@ -613,11 +635,769 @@
       ]
     },
     {
+      "id": "ADR-0002",
+      "kind": "adr",
+      "label": "ADR-0002: Banked double-buffered 64 KiB SRAM scratchpad",
+      "subsystem": "Memory / Buffers",
+      "status_halo": "blue",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 7,
+      "summary": "sram_scratchpad supplies continuous operand tiles to the 16-lane systolic array defined in ADR-0001 without stalling compute during DMA refill phases for TITAN-0 Q4 2027.",
+      "quantitative_rationale": "Partition the 64 KiB local tile store into 8 single-port 1RW SRAM banks of 8 KiB each (1024 entries x 64 bits), split logically into two 32 KiB ping-pong halves. At 500 MHz, 4 active compute banks deliver 256 bits/cycle (16 INT16 operands/cycle, 16 GB/s) while the remaining 4 banks absorb 128-bit DMA refills concurrently with zero dual-port SRAM area overhead.",
+      "files": [
+        "blocks/memory/sram_scratchpad.sv",
+        "verif/memory/test_sram_scratchpad.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0002",
+        "issue_state": "needs-dv",
+        "rtl_author": "carol-mem",
+        "verified_by": null,
+        "checklist": [
+          {
+            "text": "Verify swap_req toggles active_half_q only when drain_done and fill_done coincide.",
+            "done": false
+          },
+          {
+            "text": "Assert rst_n mid-refill and confirm fill_busy_q and bank grants clear within 1 cycle.",
+            "done": false
+          },
+          {
+            "text": "Drive simultaneous debug read and DMA write to Bank 3 and confirm dma_ready_out stalls cleanly.",
+            "done": false
+          }
+        ]
+      },
+      "onboarding_qa": [
+        {
+          "id": "ADR-0002-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does sram_scratchpad use in ADR-0002, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "64 KiB",
+            "8 KiB",
+            "1024 entries",
+            "64 bits"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0002 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0002 specifies: Partition the 64 KiB local tile store into 8 single-port 1RW SRAM banks of 8 KiB each (1024 entries x 64 bits), split logically into two 32 KiB ping-pong halves. At 500 MHz, 4 active compute banks deliver 256 bits/cycle (16 INT16 operands/cycle, 16 GB/s) while the remaining 4 banks absorb 128-bit DMA refills concurrently with zero dual-port SRAM area overhead.",
+          "source_adr": "ADR-0002"
+        },
+        {
+          "id": "ADR-0002-q2",
+          "question": "Which microarchitectural alternative did ADR-0002 reject for sram_scratchpad, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "64 KiB",
+            "dual-port",
+            "scratchpad",
+            "ADR-0002"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0002 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0002 rejected alternatives: We rejected true dual-port 1R1W SRAM macros because foundry bitcell area increased by 1.85x and leakage power rose by 42% for identical 64 KiB capacity. We also rejected an unbanked single-buffer scratchpad because DMA refill stalls reduced sustained GEMM utilization from 94% to 58%.",
+          "source_adr": "ADR-0002"
+        },
+        {
+          "id": "ADR-0002-q3",
+          "question": "How must sram_scratchpad behave under reset assertion and stall or boundary corner cases in ADR-0002?",
+          "expected_concepts": [
+            "1 cycle",
+            "swap_req",
+            "active_half_q",
+            "drain_done"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in sram_scratchpad must clear or stall cleanly per ADR-0002.",
+          "reference_answer": "ADR-0002 corner cases: Synchronous bank-swap swap_req must only toggle active_half_q when both compute drain drain_done and DMA fill fill_done assert in the same epoch, preventing read-during-write hazards. Asserting rst_n mid-refill must clear bank arbitration grants, fill_busy_q, and skid-buffer valid_q within 1 cycle without corrupting the opposite ping-pong pointer, and same-bank simultaneous debug and DMA requests must stall DMA cleanly via dma_ready_out.",
+          "source_adr": "ADR-0002"
+        },
+        {
+          "id": "ADR-0002-q4",
+          "question": "Who is eligible to sign off DV-0002 for sram_scratchpad under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "swap_req",
+            "active_half_q",
+            "drain_done",
+            "fill_done"
+          ],
+          "follow_up_prompt": "State why carol-mem cannot close DV-0002 and name the directed verification stimulus from ADR-0002.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than carol-mem must sign off DV-0002. Verify swap_req toggles active_half_q only when drain_done and fill_done coincide.",
+          "source_adr": "ADR-0002"
+        },
+        {
+          "id": "ADR-0002-q5",
+          "question": "What role does sram_scratchpad serve within the Memory / Buffers subsystem for TITAN-0 Q4 2027 in ADR-0002?",
+          "expected_concepts": [
+            "16-lane",
+            "sram_scratchpad",
+            "systolic",
+            "TITAN-0 Q4 2027"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary sram_scratchpad connects in ADR-0002.",
+          "reference_answer": "ADR-0002 context: sram_scratchpad supplies continuous operand tiles to the 16-lane systolic array defined in ADR-0001 without stalling compute during DMA refill phases for TITAN-0 Q4 2027.",
+          "source_adr": "ADR-0002"
+        }
+      ]
+    },
+    {
+      "id": "ADR-0003",
+      "kind": "adr",
+      "label": "ADR-0003: Credit-scheduled tile command sequencer FSM",
+      "subsystem": "Control / Command",
+      "status_halo": "red",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 5,
+      "summary": "cmd_sequencer decodes tile load, compute, and store commands and coordinates ping-pong buffer lifetimes against ADR-0002 for TITAN-0 Q4 2027.",
+      "quantitative_rationale": "Use a 6-state hardware command FSM paired with a 16-entry descriptor queue and 4-bit saturating-protected credit counters (load_cred_q, exec_cred_q, store_cred_q, max 8 credits each). Tracking up to 8 in-flight tiles hides 12-cycle command dispatch overhead and keeps systolic array issue bubbles to 1 cycle per 256-cycle tile (<0.4% overhead) at 500 MHz.",
+      "files": [
+        "blocks/control/cmd_sequencer.sv",
+        "verif/control/test_cmd_sequencer.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0003",
+        "issue_state": "dv-bug",
+        "rtl_author": "dave-ctrl",
+        "verified_by": null,
+        "checklist": [
+          {
+            "text": "Drive simultaneous cred_inc and cred_dec under steady-state tile traffic.",
+            "done": true
+          },
+          {
+            "text": "Fix and verify abort_tile mid-sequence restores exec_cred_q, load_cred_q, and store_cred_q to 4'd2.",
+            "done": false
+          },
+          {
+            "text": "Confirm zero-credit stall on exec_cred_q does not block status CSR reads.",
+            "done": false
+          }
+        ]
+      },
+      "onboarding_qa": [
+        {
+          "id": "ADR-0003-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does cmd_sequencer use in ADR-0003, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "4-bit",
+            "8 credits",
+            "12-cycle",
+            "1 cycle"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0003 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0003 specifies: Use a 6-state hardware command FSM paired with a 16-entry descriptor queue and 4-bit saturating-protected credit counters (load_cred_q, exec_cred_q, store_cred_q, max 8 credits each). Tracking up to 8 in-flight tiles hides 12-cycle command dispatch overhead and keeps systolic array issue bubbles to 1 cycle per 256-cycle tile (<0.4% overhead) at 500 MHz.",
+          "source_adr": "ADR-0003"
+        },
+        {
+          "id": "ADR-0003-q2",
+          "question": "Which microarchitectural alternative did ADR-0003 reject for cmd_sequencer, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "180 cycles",
+            "64x64",
+            "scoreboarding",
+            "ADR-0003"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0003 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0003 rejected alternatives: We rejected software-polled MMIO doorbells per tile because host interrupt round-trip latency exceeded 180 cycles and starved back-to-back 64x64 tiles. We also ruled out an out-of-order scoreboarding controller because hazard CAM logic added 4,200 flip-flops with zero throughput gain on deterministic static schedules.",
+          "source_adr": "ADR-0003"
+        },
+        {
+          "id": "ADR-0003-q3",
+          "question": "How must cmd_sequencer behave under reset assertion and stall or boundary corner cases in ADR-0003?",
+          "expected_concepts": [
+            "4'd2",
+            "cred_inc",
+            "cred_dec",
+            "exec_cred_q"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in cmd_sequencer must clear or stall cleanly per ADR-0003.",
+          "reference_answer": "ADR-0003 corner cases: Simultaneous cred_inc (tile release) and cred_dec (tile issue) in the same clock cycle must leave exec_cred_q net-unchanged rather than losing a credit. Asserting rst_n or abort_tile mid-sequence must reset all three credit counters to initial capacity (4'd2 ping-pong slots) and flush cmd_fifo_valid_q, and zero-credit starvation must deassert cmd_issue_valid without head-of-line deadlock on status CSR reads.",
+          "source_adr": "ADR-0003"
+        },
+        {
+          "id": "ADR-0003-q4",
+          "question": "Who is eligible to sign off DV-0003 for cmd_sequencer under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "cred_inc",
+            "cred_dec",
+            "Two-Key",
+            "dave-ctrl"
+          ],
+          "follow_up_prompt": "State why dave-ctrl cannot close DV-0003 and name the directed verification stimulus from ADR-0003.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than dave-ctrl must sign off DV-0003. Drive simultaneous cred_inc and cred_dec under steady-state tile traffic.",
+          "source_adr": "ADR-0003"
+        },
+        {
+          "id": "ADR-0003-q5",
+          "question": "What role does cmd_sequencer serve within the Control / Command subsystem for TITAN-0 Q4 2027 in ADR-0003?",
+          "expected_concepts": [
+            "cmd_sequencer",
+            "ping-pong",
+            "TITAN-0 Q4 2027",
+            "ADR-0003"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary cmd_sequencer connects in ADR-0003.",
+          "reference_answer": "ADR-0003 context: cmd_sequencer decodes tile load, compute, and store commands and coordinates ping-pong buffer lifetimes against ADR-0002 for TITAN-0 Q4 2027.",
+          "source_adr": "ADR-0003"
+        }
+      ]
+    },
+    {
+      "id": "ADR-0004",
+      "kind": "adr",
+      "label": "ADR-0004: Single-channel shared ring bus arbiter",
+      "subsystem": "Interconnect",
+      "status_halo": "green",
+      "superseded": true,
+      "superseded_by": "ADR-0007",
+      "downstream_count": 3,
+      "summary": "ring_arbiter provided the initial 4-node unidirectional ring interconnect between DMA engines and scratchpad banks during early TITAN-0 Q4 2027 bring-up before multi-tile scaling revealed bisection bandwidth limits.",
+      "quantitative_rationale": "Implement a 128-bit single-channel token-ring bus with round-robin slot rotation every 1 cycle at 500 MHz, yielding 8.0 GB/s shared peak bandwidth across 4 ring stops with 1,150 LUT-equivalent gates.",
+      "files": [
+        "blocks/interconnect/ring_arbiter.sv",
+        "verif/interconnect/test_ring_arbiter.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0004",
+        "issue_state": "dv-verified",
+        "rtl_author": "erin-noc",
+        "verified_by": "frank-dv",
+        "checklist": [
+          {
+            "text": "Verify rst_n initializes token_q to one-hot 4'b0001.",
+            "done": true
+          },
+          {
+            "text": "Stall ring_ready_in across 64 random cycles and confirm zero dropped flits.",
+            "done": true
+          }
+        ]
+      },
+      "onboarding_qa": [
+        {
+          "id": "ADR-0004-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does ring_arbiter use in ADR-0004, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "128-bit",
+            "1 cycle",
+            "500 MHz",
+            "8.0 GB/s"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0004 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0004 specifies: Implement a 128-bit single-channel token-ring bus with round-robin slot rotation every 1 cycle at 500 MHz, yielding 8.0 GB/s shared peak bandwidth across 4 ring stops with 1,150 LUT-equivalent gates.",
+          "source_adr": "ADR-0004"
+        },
+        {
+          "id": "ADR-0004-q2",
+          "question": "Which microarchitectural alternative did ADR-0004 reject for ring_arbiter, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "crossbar",
+            "ADR-0004",
+            "rejected"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0004 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0004 rejected alternatives: We initially rejected a full crossbar during bring-up to minimize top-level wiring congestion on the 2-tile FPGA prototype. Subsequent 4-tile workload traces showed that single-ring contention capped concurrent DMA + writeback throughput at 52% of peak, motivating replacement by ADR-0007.",
+          "source_adr": "ADR-0004"
+        },
+        {
+          "id": "ADR-0004-q3",
+          "question": "How must ring_arbiter behave under reset assertion and stall or boundary corner cases in ADR-0004?",
+          "expected_concepts": [
+            "4'b0001",
+            "rst_n",
+            "token_q",
+            "ring_ready_in"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in ring_arbiter must clear or stall cleanly per ADR-0004.",
+          "reference_answer": "ADR-0004 corner cases: Active-low rst_n must initialize exactly one hot token bit (token_q == 4'b0001) so the ring neither goes tokenless nor spawns duplicate grants. Backpressure on ring_ready_in must freeze token rotation in lockstep with flit skid registers to prevent flit overwrite.",
+          "source_adr": "ADR-0004"
+        },
+        {
+          "id": "ADR-0004-q4",
+          "question": "Who is eligible to sign off DV-0004 for ring_arbiter under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "4'b0001",
+            "rst_n",
+            "token_q",
+            "Two-Key"
+          ],
+          "follow_up_prompt": "State why erin-noc cannot close DV-0004 and name the directed verification stimulus from ADR-0004.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than erin-noc must sign off DV-0004. Verify rst_n initializes token_q to one-hot 4'b0001.",
+          "source_adr": "ADR-0004"
+        },
+        {
+          "id": "ADR-0004-q5",
+          "question": "What role does ring_arbiter serve within the Interconnect subsystem for TITAN-0 Q4 2027 in ADR-0004?",
+          "expected_concepts": [
+            "ring_arbiter",
+            "scratchpad",
+            "Interconnect",
+            "TITAN-0 Q4 2027"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary ring_arbiter connects in ADR-0004.",
+          "reference_answer": "ADR-0004 context: ring_arbiter provided the initial 4-node unidirectional ring interconnect between DMA engines and scratchpad banks during early TITAN-0 Q4 2027 bring-up before multi-tile scaling revealed bisection bandwidth limits.",
+          "source_adr": "ADR-0004"
+        }
+      ]
+    },
+    {
+      "id": "ADR-0005",
+      "kind": "adr",
+      "label": "ADR-0005: Fixed-width 128-bit static tile descriptor ISA",
+      "subsystem": "Compiler / Runtime",
+      "status_halo": "blue",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 3,
+      "summary": "descriptor_codegen lowers tiled tensor graphs in the Compiler / Runtime subsystem into binary command packets consumed directly by the hardware sequencer in ADR-0003 for TITAN-0 Q4 2027.",
+      "quantitative_rationale": "Encode every DMA load, systolic compute, activation quantize, and writeback operation as an aligned 128-bit (16-byte) fixed-width descriptor containing a 4-bit opcode, 4-bit dependency mask, 24-bit base address, 16-bit stride, and 16-bit tile dimensions (M, N, K up to 256). Fixed 128-bit alignment matches single-beat interconnect width so hardware decodes 1 descriptor/cycle with zero variable-length alignment shifters.",
+      "files": [
+        "blocks/compiler/descriptor_codegen.py",
+        "verif/compiler/test_descriptor_codegen.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0005",
+        "issue_state": "needs-dv",
+        "rtl_author": "grace-comp",
+        "verified_by": null,
+        "checklist": [
+          {
+            "text": "Verify M == 0, N == 0, and K == 257 descriptors raise deterministic bounds errors.",
+            "done": false
+          },
+          {
+            "text": "Confirm 128-bit packed binary layout matches cmd_sequencer field offsets.",
+            "done": false
+          },
+          {
+            "text": "Verify soft reset clears dep_mask[3:0] before next kernel launch.",
+            "done": false
+          }
+        ]
+      },
+      "onboarding_qa": [
+        {
+          "id": "ADR-0005-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does descriptor_codegen use in ADR-0005, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "128-bit",
+            "16-byte",
+            "4-bit",
+            "24-bit"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0005 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0005 specifies: Encode every DMA load, systolic compute, activation quantize, and writeback operation as an aligned 128-bit (16-byte) fixed-width descriptor containing a 4-bit opcode, 4-bit dependency mask, 24-bit base address, 16-bit stride, and 16-bit tile dimensions (M, N, K up to 256). Fixed 128-bit alignment matches single-beat interconnect width so hardware decodes 1 descriptor/cycle with zero variable-length alignment shifters.",
+          "source_adr": "ADR-0005"
+        },
+        {
+          "id": "ADR-0005-q2",
+          "question": "Which microarchitectural alternative did ADR-0005 reject for descriptor_codegen, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "96-bit",
+            "3-stage",
+            "ADR-0005"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0005 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0005 rejected alternatives: We rejected variable-length 32/64/96-bit byte-packed instructions because cross-cacheline fetch alignment required a 3-stage barrel shifter and stalled issue on unaligned branch targets. We also rejected host-side runtime microcode expansion because descriptor ring memory footprint grew by 3.4x on 12-layer transformer blocks.",
+          "source_adr": "ADR-0005"
+        },
+        {
+          "id": "ADR-0005-q3",
+          "question": "How must descriptor_codegen behave under reset assertion and stall or boundary corner cases in ADR-0005?",
+          "expected_concepts": [
+            "dep_mask",
+            "overflow",
+            "reset",
+            "ADR-0005"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in descriptor_codegen must clear or stall cleanly per ADR-0005.",
+          "reference_answer": "ADR-0005 corner cases: The compiler emitter and hardware decoder must reject M == 0, N == 0, or K > 256 descriptors with an explicit bounds error before hardware accumulator overflow can occur. Dependency mask bits (dep_mask[3:0]) must clear on pipeline abort or soft reset so subsequent kernel launches never inherit stale completion flags.",
+          "source_adr": "ADR-0005"
+        },
+        {
+          "id": "ADR-0005-q4",
+          "question": "Who is eligible to sign off DV-0005 for descriptor_codegen under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "Two-Key",
+            "grace-comp",
+            "DV-0005"
+          ],
+          "follow_up_prompt": "State why grace-comp cannot close DV-0005 and name the directed verification stimulus from ADR-0005.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than grace-comp must sign off DV-0005. Verify M == 0, N == 0, and K == 257 descriptors raise deterministic bounds errors.",
+          "source_adr": "ADR-0005"
+        },
+        {
+          "id": "ADR-0005-q5",
+          "question": "What role does descriptor_codegen serve within the Compiler / Runtime subsystem for TITAN-0 Q4 2027 in ADR-0005?",
+          "expected_concepts": [
+            "descriptor_codegen",
+            "Compiler / Runtime",
+            "TITAN-0 Q4 2027",
+            "ADR-0005"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary descriptor_codegen connects in ADR-0005.",
+          "reference_answer": "ADR-0005 context: descriptor_codegen lowers tiled tensor graphs in the Compiler / Runtime subsystem into binary command packets consumed directly by the hardware sequencer in ADR-0003 for TITAN-0 Q4 2027.",
+          "source_adr": "ADR-0005"
+        }
+      ]
+    },
+    {
+      "id": "ADR-0006",
+      "kind": "adr",
+      "label": "ADR-0006: Tiled INT16 GEMM and attention golden workload suite",
+      "subsystem": "Workloads",
+      "status_halo": "green",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 1,
+      "summary": "gemm_tile_harness provides bit-accurate INT16/INT40 golden reference kernels and descriptor traces in the Workloads subsystem, validating end-to-end schedules emitted by ADR-0005 toward TITAN-0 Q4 2027 tape-out sign-off.",
+      "quantitative_rationale": "Standardize three canonical golden workloads: 64x64x256 dense INT16 GEMM, 128x64 causal multi-head attention score projection, and 17x19x33 prime-dimension tail padding, using exact 40-bit two's-complement integer accumulation and deterministic round-to-nearest-even requantization to 16 bits. Executing all three suites completes in under 45 seconds in RTL co-simulation (184,320 MAC operations total) with 0-ULP mismatch tolerance against hardware outputs.",
+      "files": [
+        "blocks/workloads/gemm_tile_harness.py",
+        "verif/workloads/test_gemm_tile_harness.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0006",
+        "issue_state": "dv-verified",
+        "rtl_author": "henry-wl",
+        "verified_by": "alice-rtl",
+        "checklist": [
+          {
+            "text": "Execute 64x64x256 INT16 GEMM and confirm 0-ULP match against 40-bit accumulator hardware model.",
+            "done": true
+          },
+          {
+            "text": "Execute 17x19x33 tail-padded GEMM and verify out-of-bounds lanes contribute zero.",
+            "done": true
+          },
+          {
+            "text": "Inject soft reset between workload suites 1 and 2 and confirm bit-identical output digests.",
+            "done": true
+          }
+        ]
+      },
+      "onboarding_qa": [
+        {
+          "id": "ADR-0006-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does gemm_tile_harness use in ADR-0006, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "64x64x256",
+            "128x64",
+            "17x19x33",
+            "40-bit"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0006 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0006 specifies: Standardize three canonical golden workloads: 64x64x256 dense INT16 GEMM, 128x64 causal multi-head attention score projection, and 17x19x33 prime-dimension tail padding, using exact 40-bit two's-complement integer accumulation and deterministic round-to-nearest-even requantization to 16 bits. Executing all three suites completes in under 45 seconds in RTL co-simulation (184,320 MAC operations total) with 0-ULP mismatch tolerance against hardware outputs.",
+          "source_adr": "ADR-0006"
+        },
+        {
+          "id": "ADR-0006-q2",
+          "question": "Which microarchitectural alternative did ADR-0006 reject for gemm_tile_harness, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "clear_acc",
+            "ADR-0006",
+            "rejected"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0006 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0006 rejected alternatives: We rejected IEEE FP32 approximate reference comparison with 1e-3 relative tolerance because floating-point rounding masked off-by-one clear_acc and saturation boundary bugs in hardware. We also rejected multi-million-cycle full-model traces in per-PR CI because Verilator simulation exceeded 25 minutes per commit.",
+          "source_adr": "ADR-0006"
+        },
+        {
+          "id": "ADR-0006-q3",
+          "question": "How must gemm_tile_harness behave under reset assertion and stall or boundary corner cases in ADR-0006?",
+          "expected_concepts": [
+            "17x19x33",
+            "40-bit",
+            "zero-pad",
+            "scratchpad"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in gemm_tile_harness must clear or stall cleanly per ADR-0006.",
+          "reference_answer": "ADR-0006 corner cases: Non-multiple-of-16 tail tiles (17x19x33) must zero-pad out-of-bounds lanes so masked boundary elements contribute exact 0 to the 40-bit accumulator. Back-to-back workload launches with mid-run soft reset between suite 1 and suite 2 must produce bit-identical digests regardless of residual scratchpad contents from the prior run.",
+          "source_adr": "ADR-0006"
+        },
+        {
+          "id": "ADR-0006-q4",
+          "question": "Who is eligible to sign off DV-0006 for gemm_tile_harness under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "64x64x256",
+            "0-ULP",
+            "40-bit",
+            "Two-Key"
+          ],
+          "follow_up_prompt": "State why henry-wl cannot close DV-0006 and name the directed verification stimulus from ADR-0006.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than henry-wl must sign off DV-0006. Execute 64x64x256 INT16 GEMM and confirm 0-ULP match against 40-bit accumulator hardware model.",
+          "source_adr": "ADR-0006"
+        },
+        {
+          "id": "ADR-0006-q5",
+          "question": "What role does gemm_tile_harness serve within the Workloads subsystem for TITAN-0 Q4 2027 in ADR-0006?",
+          "expected_concepts": [
+            "gemm_tile_harness",
+            "Workloads",
+            "TITAN-0 Q4 2027",
+            "ADR-0006"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary gemm_tile_harness connects in ADR-0006.",
+          "reference_answer": "ADR-0006 context: gemm_tile_harness provides bit-accurate INT16/INT40 golden reference kernels and descriptor traces in the Workloads subsystem, validating end-to-end schedules emitted by ADR-0005 toward TITAN-0 Q4 2027 tape-out sign-off.",
+          "source_adr": "ADR-0006"
+        }
+      ]
+    },
+    {
+      "id": "ADR-0007",
+      "kind": "adr",
+      "label": "ADR-0007: 4x4 wormhole credit-based crossbar router",
+      "subsystem": "Interconnect",
+      "status_halo": "amber",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 1,
+      "summary": "noc_credit_router supersedes ADR-0004 in the Interconnect subsystem to eliminate shared-ring contention when streaming concurrent DMA loads and tile writebacks for TITAN-0 Q4 2027.",
+      "quantitative_rationale": "Replace the single shared ring with a non-blocking 4x4 128-bit wormhole crossbar router featuring 2 virtual channels (request VC0, response VC1) and 4-flit skid input buffers per port. At 500 MHz, the 4x4 crossbar delivers 32.0 GB/s aggregate bisection bandwidth (4x ADR-0004's 8.0 GB/s) with 2-cycle cut-through latency while fitting inside 0.088 mm2 post-synthesis area.",
+      "files": [
+        "blocks/interconnect/noc_credit_router.sv",
+        "verif/interconnect/test_noc_credit_router.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0007",
+        "issue_state": "needs-dv",
+        "rtl_author": "erin-noc",
+        "verified_by": null,
+        "checklist": [
+          {
+            "text": "Drive 4x4 all-to-all traffic with requests on VC0 and responses on VC1 for 10,000 cycles without deadlock.",
+            "done": true
+          },
+          {
+            "text": "Assert rst_n mid-packet and confirm locked output grants release and vc_credit_cnt_q resets to 3'd4.",
+            "done": false
+          },
+          {
+            "text": "Verify 4-flit skid backpressure under alternating credit return latency.",
+            "done": false
+          }
+        ]
+      },
+      "onboarding_qa": [
+        {
+          "id": "ADR-0007-q1",
+          "question": "What quantitative bitwidth, capacity, or pipeline sizing does noc_credit_router use in ADR-0007, and what operating bound does that choice guarantee?",
+          "expected_concepts": [
+            "4x4",
+            "128-bit",
+            "4-flit",
+            "500 MHz"
+          ],
+          "follow_up_prompt": "Cite the exact width, buffer depth, or frequency metric from ADR-0007 and state what breaks if it is reduced.",
+          "reference_answer": "ADR-0007 specifies: Replace the single shared ring with a non-blocking 4x4 128-bit wormhole crossbar router featuring 2 virtual channels (request VC0, response VC1) and 4-flit skid input buffers per port. At 500 MHz, the 4x4 crossbar delivers 32.0 GB/s aggregate bisection bandwidth (4x ADR-0004's 8.0 GB/s) with 2-cycle cut-through latency while fitting inside 0.088 mm2 post-synthesis area.",
+          "source_adr": "ADR-0007"
+        },
+        {
+          "id": "ADR-0007-q2",
+          "question": "Which microarchitectural alternative did ADR-0007 reject for noc_credit_router, and what measured timing, area, or utilization cost ruled it out?",
+          "expected_concepts": [
+            "32-flit",
+            "4-flit",
+            "cut-through",
+            "wormhole"
+          ],
+          "follow_up_prompt": "Name the rejected architecture in ADR-0007 and state the quantitative penalty it incurred.",
+          "reference_answer": "ADR-0007 rejected alternatives: We superseded the single-channel ring in ADR-0004 because concurrent read/write traffic suffered head-of-line blocking at 52% utilization. We also rejected virtual-cut-through buffering (full 32-flit packet buffers per port) because buffer flip-flop area grew by 3.6x compared to 4-flit wormhole skid queues.",
+          "source_adr": "ADR-0007"
+        },
+        {
+          "id": "ADR-0007-q3",
+          "question": "How must noc_credit_router behave under reset assertion and stall or boundary corner cases in ADR-0007?",
+          "expected_concepts": [
+            "3'd4",
+            "rst_n",
+            "vc_credit_cnt_q",
+            "deadlock"
+          ],
+          "follow_up_prompt": "Specify which state registers or handshake signals in noc_credit_router must clear or stall cleanly per ADR-0007.",
+          "reference_answer": "ADR-0007 corner cases: Strict VC separation (DMA requests on VC0, SRAM responses on VC1) must be enforced at injection ports to prevent request-response protocol deadlock under all-to-all traffic. Asserting rst_n during multi-flit wormhole packet traversal must release locked output port grants, clear vc_credit_cnt_q to 3'd4, and drop tail flits cleanly without stranding downstream routers.",
+          "source_adr": "ADR-0007"
+        },
+        {
+          "id": "ADR-0007-q4",
+          "question": "Who is eligible to sign off DV-0007 for noc_credit_router under the Two-Key DV rule, and what primary Break-This check must pass?",
+          "expected_concepts": [
+            "4x4",
+            "000 cycles",
+            "Two-Key",
+            "deadlock"
+          ],
+          "follow_up_prompt": "State why erin-noc cannot close DV-0007 and name the directed verification stimulus from ADR-0007.",
+          "reference_answer": "Under the Two-Key DV rule, an engineer other than erin-noc must sign off DV-0007. Drive 4x4 all-to-all traffic with requests on VC0 and responses on VC1 for 10,000 cycles without deadlock.",
+          "source_adr": "ADR-0007"
+        },
+        {
+          "id": "ADR-0007-q5",
+          "question": "What role does noc_credit_router serve within the Interconnect subsystem for TITAN-0 Q4 2027 in ADR-0007?",
+          "expected_concepts": [
+            "noc_credit_router",
+            "Interconnect",
+            "TITAN-0 Q4 2027",
+            "ADR-0007"
+          ],
+          "follow_up_prompt": "Identify the upstream and downstream dataflow boundary noc_credit_router connects in ADR-0007.",
+          "reference_answer": "ADR-0007 context: noc_credit_router supersedes ADR-0004 in the Interconnect subsystem to eliminate shared-ring contention when streaming concurrent DMA loads and tile writebacks for TITAN-0 Q4 2027.",
+          "source_adr": "ADR-0007"
+        }
+      ]
+    },
+    {
+      "id": "block:cmd_sequencer",
+      "kind": "block",
+      "label": "cmd_sequencer",
+      "subsystem": "Control / Command",
+      "status_halo": "red",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Hardware/software block cmd_sequencer implementing ADR-0003 (Credit-scheduled tile command sequencer FSM).",
+      "quantitative_rationale": "Use a 6-state hardware command FSM paired with a 16-entry descriptor queue and 4-bit saturating-protected credit counters (load_cred_q, exec_cred_q, store_cred_q, max 8 credits each). Tracking up to 8 in-flight tiles hides 12-cycle command dispatch overhead and keeps systolic array issue bubbles to 1 cycle per 256-cycle tile (<0.4% overhead) at 500 MHz.",
+      "files": [
+        "blocks/control/cmd_sequencer.sv",
+        "verif/control/test_cmd_sequencer.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0003",
+        "issue_state": "dv-bug",
+        "rtl_author": "dave-ctrl",
+        "verified_by": null,
+        "checklist": [
+          {
+            "text": "Drive simultaneous cred_inc and cred_dec under steady-state tile traffic.",
+            "done": true
+          },
+          {
+            "text": "Fix and verify abort_tile mid-sequence restores exec_cred_q, load_cred_q, and store_cred_q to 4'd2.",
+            "done": false
+          },
+          {
+            "text": "Confirm zero-credit stall on exec_cred_q does not block status CSR reads.",
+            "done": false
+          }
+        ]
+      },
+      "onboarding_qa": []
+    },
+    {
+      "id": "block:descriptor_codegen",
+      "kind": "block",
+      "label": "descriptor_codegen",
+      "subsystem": "Compiler / Runtime",
+      "status_halo": "blue",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Hardware/software block descriptor_codegen implementing ADR-0005 (Fixed-width 128-bit static tile descriptor ISA).",
+      "quantitative_rationale": "Encode every DMA load, systolic compute, activation quantize, and writeback operation as an aligned 128-bit (16-byte) fixed-width descriptor containing a 4-bit opcode, 4-bit dependency mask, 24-bit base address, 16-bit stride, and 16-bit tile dimensions (M, N, K up to 256). Fixed 128-bit alignment matches single-beat interconnect width so hardware decodes 1 descriptor/cycle with zero variable-length alignment shifters.",
+      "files": [
+        "blocks/compiler/descriptor_codegen.py",
+        "verif/compiler/test_descriptor_codegen.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0005",
+        "issue_state": "needs-dv",
+        "rtl_author": "grace-comp",
+        "verified_by": null,
+        "checklist": [
+          {
+            "text": "Verify M == 0, N == 0, and K == 257 descriptors raise deterministic bounds errors.",
+            "done": false
+          },
+          {
+            "text": "Confirm 128-bit packed binary layout matches cmd_sequencer field offsets.",
+            "done": false
+          },
+          {
+            "text": "Verify soft reset clears dep_mask[3:0] before next kernel launch.",
+            "done": false
+          }
+        ]
+      },
+      "onboarding_qa": []
+    },
+    {
+      "id": "block:gemm_tile_harness",
+      "kind": "block",
+      "label": "gemm_tile_harness",
+      "subsystem": "Workloads",
+      "status_halo": "green",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Hardware/software block gemm_tile_harness implementing ADR-0006 (Tiled INT16 GEMM and attention golden workload suite).",
+      "quantitative_rationale": "Standardize three canonical golden workloads: 64x64x256 dense INT16 GEMM, 128x64 causal multi-head attention score projection, and 17x19x33 prime-dimension tail padding, using exact 40-bit two's-complement integer accumulation and deterministic round-to-nearest-even requantization to 16 bits. Executing all three suites completes in under 45 seconds in RTL co-simulation (184,320 MAC operations total) with 0-ULP mismatch tolerance against hardware outputs.",
+      "files": [
+        "blocks/workloads/gemm_tile_harness.py",
+        "verif/workloads/test_gemm_tile_harness.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0006",
+        "issue_state": "dv-verified",
+        "rtl_author": "henry-wl",
+        "verified_by": "alice-rtl",
+        "checklist": [
+          {
+            "text": "Execute 64x64x256 INT16 GEMM and confirm 0-ULP match against 40-bit accumulator hardware model.",
+            "done": true
+          },
+          {
+            "text": "Execute 17x19x33 tail-padded GEMM and verify out-of-bounds lanes contribute zero.",
+            "done": true
+          },
+          {
+            "text": "Inject soft reset between workload suites 1 and 2 and confirm bit-identical output digests.",
+            "done": true
+          }
+        ]
+      },
+      "onboarding_qa": []
+    },
+    {
+      "id": "block:noc_credit_router",
+      "kind": "block",
+      "label": "noc_credit_router",
+      "subsystem": "Interconnect",
+      "status_halo": "amber",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Hardware/software block noc_credit_router implementing ADR-0007 (4x4 wormhole credit-based crossbar router).",
+      "quantitative_rationale": "Replace the single shared ring with a non-blocking 4x4 128-bit wormhole crossbar router featuring 2 virtual channels (request VC0, response VC1) and 4-flit skid input buffers per port. At 500 MHz, the 4x4 crossbar delivers 32.0 GB/s aggregate bisection bandwidth (4x ADR-0004's 8.0 GB/s) with 2-cycle cut-through latency while fitting inside 0.088 mm2 post-synthesis area.",
+      "files": [
+        "blocks/interconnect/noc_credit_router.sv",
+        "verif/interconnect/test_noc_credit_router.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0007",
+        "issue_state": "needs-dv",
+        "rtl_author": "erin-noc",
+        "verified_by": null,
+        "checklist": [
+          {
+            "text": "Drive 4x4 all-to-all traffic with requests on VC0 and responses on VC1 for 10,000 cycles without deadlock.",
+            "done": true
+          },
+          {
+            "text": "Assert rst_n mid-packet and confirm locked output grants release and vc_credit_cnt_q resets to 3'd4.",
+            "done": false
+          },
+          {
+            "text": "Verify 4-flit skid backpressure under alternating credit return latency.",
+            "done": false
+          }
+        ]
+      },
+      "onboarding_qa": []
+    },
+    {
       "id": "block:pe_mac",
       "kind": "block",
       "label": "pe_mac",
       "subsystem": "Compute / PEs",
-      "status_halo": "blue",
+      "status_halo": "green",
       "superseded": false,
       "superseded_by": null,
       "downstream_count": 0,
@@ -629,12 +1409,90 @@
       ],
       "dv_status": {
         "dv_id": "DV-0001",
-        "issue_state": "needs-dv",
+        "issue_state": "dv-verified",
         "rtl_author": "alice-rtl",
+        "verified_by": "bob-dv",
+        "checklist": [
+          {
+            "text": "Assert async active-low rst_n clears prod_q, acc_q, and valid_out_q within 1 cycle during active valid_in.",
+            "done": true
+          },
+          {
+            "text": "Drive 256 consecutive maximum negative INT16 beats (-32768 * -32768) to verify 40-bit guard boundary.",
+            "done": true
+          },
+          {
+            "text": "Toggle ready_in stall every cycle to confirm zero dropped or double-counted MAC beats.",
+            "done": true
+          }
+        ]
+      },
+      "onboarding_qa": []
+    },
+    {
+      "id": "block:ring_arbiter",
+      "kind": "block",
+      "label": "ring_arbiter",
+      "subsystem": "Interconnect",
+      "status_halo": "green",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Hardware/software block ring_arbiter implementing ADR-0004 (Single-channel shared ring bus arbiter).",
+      "quantitative_rationale": "Implement a 128-bit single-channel token-ring bus with round-robin slot rotation every 1 cycle at 500 MHz, yielding 8.0 GB/s shared peak bandwidth across 4 ring stops with 1,150 LUT-equivalent gates.",
+      "files": [
+        "blocks/interconnect/ring_arbiter.sv",
+        "verif/interconnect/test_ring_arbiter.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0004",
+        "issue_state": "dv-verified",
+        "rtl_author": "erin-noc",
+        "verified_by": "frank-dv",
+        "checklist": [
+          {
+            "text": "Verify rst_n initializes token_q to one-hot 4'b0001.",
+            "done": true
+          },
+          {
+            "text": "Stall ring_ready_in across 64 random cycles and confirm zero dropped flits.",
+            "done": true
+          }
+        ]
+      },
+      "onboarding_qa": []
+    },
+    {
+      "id": "block:sram_scratchpad",
+      "kind": "block",
+      "label": "sram_scratchpad",
+      "subsystem": "Memory / Buffers",
+      "status_halo": "blue",
+      "superseded": false,
+      "superseded_by": null,
+      "downstream_count": 0,
+      "summary": "Hardware/software block sram_scratchpad implementing ADR-0002 (Banked double-buffered 64 KiB SRAM scratchpad).",
+      "quantitative_rationale": "Partition the 64 KiB local tile store into 8 single-port 1RW SRAM banks of 8 KiB each (1024 entries x 64 bits), split logically into two 32 KiB ping-pong halves. At 500 MHz, 4 active compute banks deliver 256 bits/cycle (16 INT16 operands/cycle, 16 GB/s) while the remaining 4 banks absorb 128-bit DMA refills concurrently with zero dual-port SRAM area overhead.",
+      "files": [
+        "blocks/memory/sram_scratchpad.sv",
+        "verif/memory/test_sram_scratchpad.py"
+      ],
+      "dv_status": {
+        "dv_id": "DV-0002",
+        "issue_state": "needs-dv",
+        "rtl_author": "carol-mem",
         "verified_by": null,
         "checklist": [
           {
-            "text": "Asynchronous active-low rst_n must clear prod_q, acc_q, stage1_valid_q, and valid_out_q within 1 cycle during active valid_in traffic. Simultaneous clear_acc and valid_in must load the new extended product rather than adding stale accumulator state, and alternating ready_in backpressure stalls must hold pipe_advance low with zero dropped or double-counted beats across 256-deep maximum negative (-32768 * -32768) bursts.",
+            "text": "Verify swap_req toggles active_half_q only when drain_done and fill_done coincide.",
+            "done": false
+          },
+          {
+            "text": "Assert rst_n mid-refill and confirm fill_busy_q and bank grants clear within 1 cycle.",
+            "done": false
+          },
+          {
+            "text": "Drive simultaneous debug read and DMA write to Bank 3 and confirm dma_ready_out stalls cleanly.",
             "done": false
           }
         ]
@@ -644,14 +1502,99 @@
   ],
   "edges": [
     {
+      "source": "block:cmd_sequencer",
+      "target": "ADR-0003",
+      "relation": "implements"
+    },
+    {
+      "source": "block:descriptor_codegen",
+      "target": "ADR-0005",
+      "relation": "implements"
+    },
+    {
+      "source": "block:gemm_tile_harness",
+      "target": "ADR-0006",
+      "relation": "implements"
+    },
+    {
+      "source": "block:noc_credit_router",
+      "target": "ADR-0007",
+      "relation": "implements"
+    },
+    {
       "source": "block:pe_mac",
       "target": "ADR-0001",
+      "relation": "implements"
+    },
+    {
+      "source": "block:ring_arbiter",
+      "target": "ADR-0004",
+      "relation": "implements"
+    },
+    {
+      "source": "block:sram_scratchpad",
+      "target": "ADR-0002",
       "relation": "implements"
     },
     {
       "source": "ADR-0001",
       "target": "subsystem:compute-pes",
       "relation": "belongs_to"
+    },
+    {
+      "source": "ADR-0002",
+      "target": "subsystem:memory-buffers",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "ADR-0003",
+      "target": "subsystem:control-command",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "ADR-0004",
+      "target": "subsystem:interconnect",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "ADR-0007",
+      "target": "ADR-0004",
+      "relation": "supersedes"
+    },
+    {
+      "source": "ADR-0005",
+      "target": "subsystem:compiler-runtime",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "ADR-0006",
+      "target": "subsystem:workloads",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "ADR-0007",
+      "target": "subsystem:interconnect",
+      "relation": "belongs_to"
+    },
+    {
+      "source": "ADR-0002",
+      "target": "ADR-0001",
+      "relation": "depends_on"
+    },
+    {
+      "source": "ADR-0003",
+      "target": "ADR-0002",
+      "relation": "depends_on"
+    },
+    {
+      "source": "ADR-0005",
+      "target": "ADR-0003",
+      "relation": "depends_on"
+    },
+    {
+      "source": "ADR-0006",
+      "target": "ADR-0005",
+      "relation": "depends_on"
     },
     {
       "source": "subsystem:compute-pes",
