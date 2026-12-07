@@ -22,12 +22,15 @@ GH_TOKEN="$(gh auth token)" python3 .titan/scripts/bootstrap_repo.py
 
 If `bootstrap_repo.py` says your token lacks Projects v2 permission, run `gh auth refresh -s project` and rerun that line, or skip it since pull request checks still work.
 
-## 3. Add your Gemini key on GitHub for optional AI review questions
+## 3. Check the local Raspberry Pi reviewer daemon
 
-Skip this step to use default offline review questions. Run this command inside `~/titan-kit-sandbox` and paste your Gemini API key at the prompt:
+This repository uses `"provider": "agy"` in `.titan/config.json`, so no `GEMINI_API_KEY` secret is needed in GitHub Actions. GitHub Actions runs Verilator and Yosys `lint-gate` checks and Two-Key DV verification on every pull request. The local `titan-reviewer.service` daemon on the Raspberry Pi runs `agy` Socratic design reviews, compiles merged pull requests into `ADR-XXXX` records and `DV-XXXX` issues, and refreshes the Bubble Map.
+
+Check daemon status or register another repository from your terminal:
 
 ```bash
-gh secret set GEMINI_API_KEY
+titan-reviewer status
+titan-reviewer add <owner/repo>
 ```
 
 ## 4. Test how a pull request catches a hardware bug

@@ -631,6 +631,9 @@ def synthesize_socratic_question(
     human_comments: Sequence[PRComment],
     bot_comments: Sequence[PRComment],
     offline: bool,
+    diff_text: str = "",
+    workspace_dir: Path | None = None,
+    require_bwrap: bool = False,
 ) -> str:
     prior_bot_texts = [
         _normalize_question_for_dedup(c.body)
@@ -669,9 +672,16 @@ def synthesize_socratic_question(
             "Never include praise, greetings, hedging, bullet lists, or markdown headings, and never repeat "
             "a prior review question verbatim."
         )
+        diff_excerpt = diff_text[:12000].strip()
+        workspace_note = (
+            f"Workspace context: When repository files are present in the current workspace, "
+            f"connected hardware modules and existing ADRs under {config.paths.adrs} may be inspected for context.\n"
+        )
+        diff_block = f"Diff excerpt:\n{diff_excerpt}\n" if diff_excerpt else ""
         user_prompt = (
             f"Project: {config.project_name} ({config.target_milestone})\n"
             f"Configured subsystems: {', '.join(config.subsystems)}\n"
+            f"{workspace_note}"
             f"PR Title: {pr_title}\n"
             f"PR Body: {pr_body}\n"
             f"Contributor Replies: {human_replies_block}\n"
@@ -682,16 +692,22 @@ def synthesize_socratic_question(
             f"Detected signals: {sig_summary}\n"
             f"Missing rubrics: {missing_summary}\n"
             f"Focus rubric: {chosen_rubric} ({RUBRIC_DESCRIPTIONS.get(chosen_rubric, chosen_rubric)})\n"
+            f"{diff_block}"
         )
-        raw_llm = common.generate_with_gemini(
+        raw_llm = common.generate_llm_text(
             config,
             system_instruction,
             user_prompt,
             offline=False,
+            workspace_dir=workspace_dir,
+            require_bwrap=require_bwrap,
         )
         if raw_llm:
             try:
-                cleaned_llm = common.enforce_anti_ai_voice(raw_llm, max_sentences=3)
+                cleaned_llm = common.enforce_anti_ai_voice(
+                    common.scrub_secrets(raw_llm),
+                    max_sentences=3,
+                )
             except ValueError:
                 cleaned_llm = ""
             if cleaned_llm and _normalize_question_for_dedup(cleaned_llm) not in prior_set:
@@ -741,6 +757,8 @@ def evaluate_pr_socratic(
     fallback_files: Sequence[str] = (),
     now: datetime | None = None,
     offline: bool = True,
+    workspace_dir: Path | None = None,
+    require_bwrap: bool = False,
 ) -> SocraticOutcome:
     parsed_comments = [parse_comment_entry(c, default_author=pr_author) for c in comments]
     bot_comments, human_comments = partition_comments(parsed_comments)
@@ -824,6 +842,9 @@ def evaluate_pr_socratic(
         human_comments=human_comments,
         bot_comments=bot_comments,
         offline=offline,
+        diff_text=diff_text,
+        workspace_dir=workspace_dir,
+        require_bwrap=require_bwrap,
     )
     return SocraticOutcome(
         status="needs_justification",
@@ -1231,6 +1252,8 @@ def main(argv: list[str] | None = None) -> int:
             comments=raw_comments,
             fallback_files=fallback_files,
             offline=offline,
+            workspace_dir=repo_root,
+            require_bwrap=False,
         )
     except ValueError as exc:
         print(f"ERROR [DISMISS-REASON]: {exc}", file=sys.stderr)
@@ -1241,11 +1264,19 @@ def main(argv: list[str] | None = None) -> int:
             dismissals_path = Path(args.dismissals_out)
             display_target = str(args.dismissals_out)
         else:
-            dismissals_path = repo_root / config.paths.dismissals
+            try:
+                dismissals_path = common.resolve_confined_repo_path(repo_root, config.paths.dismissals)
+            except ValueError as exc:
+                print(f"ERROR [CONFIG]: {exc}", file=sys.stderr)
+                return 2
             display_target = config.paths.dismissals
 
         if not args.dry_run or args.dismissals_out:
-            common.append_dismissal_idempotent(dismissals_path, outcome.dismissal_record)
+            try:
+                common.append_dismissal_idempotent(dismissals_path, outcome.dismissal_record)
+            except ValueError as exc:
+                print(f"ERROR [CONFIG]: {exc}", file=sys.stderr)
+                return 2
         _write_json_out(args.json_out, outcome)
         print(f"PASS [DISMISSED]: Override logged to {display_target}")
         return 0

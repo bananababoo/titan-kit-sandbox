@@ -2,7 +2,7 @@
   "project_name": "TITAN Sandbox",
   "target_milestone": "TITAN-0 Q4 2027",
   "llm": {
-    "provider": "gemini",
+    "provider": "agy",
     "model": "gemini-2.5-flash",
     "api_key_env": "GEMINI_API_KEY"
   },

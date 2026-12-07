@@ -251,6 +251,31 @@ jobs:
             exit 1
           fi
 
+          DEFER_SOCRATIC="false"
+          if python3 -c 'import sys; sys.path.insert(0, ".titan/scripts"); import common; cfg = common.load_config(".titan/config.json"); raise SystemExit(0 if (cfg.llm.provider == "agy" and not common.is_agy_available()) else 1)'; then
+            DEFER_SOCRATIC="true"
+          fi
+
+          if [ "${DEFER_SOCRATIC}" = "true" ]; then
+            echo "Deferring Socratic review to external agy reviewer daemon (llm.provider=agy, agy not installed on runner)."
+            python3 .titan/scripts/dv_handoff.py \
+              --check-two-key \
+              --repo "${REPO}" \
+              --pr-number "${PR_NUMBER}" \
+              --pr-title "${PR_TITLE}" \
+              --pr-body "${PR_BODY}" \
+              --dv-pr-author "${PR_AUTHOR}"
+            TWO_KEY_RC=$?
+            if [ "${TWO_KEY_RC}" -ne 0 ]; then
+              gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+                -f state="failure" \
+                -f context="socratic-and-dv-gate" \
+                -f description="Two-Key DV violation: RTL author cannot verify own DV issue." >/dev/null || true
+              exit 1
+            fi
+            exit 0
+          fi
+
           python3 .titan/scripts/socratic_review.py \
             --repo "${REPO}" \
             --diff-file /tmp/pr_changes.diff \

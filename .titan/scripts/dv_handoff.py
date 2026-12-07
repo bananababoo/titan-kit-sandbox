@@ -335,8 +335,9 @@ def _merge_llm_adr_sections(
     if not raw_llm or not raw_llm.strip():
         return defaults
 
+    scrubbed_raw = common.scrub_secrets(raw_llm)
     merged = dict(defaults)
-    candidate_json = raw_llm.strip()
+    candidate_json = scrubbed_raw.strip()
     fence_match = _JSON_FENCE_RE.search(candidate_json)
     if fence_match:
         candidate_json = fence_match.group(1)
@@ -357,24 +358,27 @@ def _merge_llm_adr_sections(
                 val = parsed.get(key_src)
                 if isinstance(val, str) and val.strip():
                     try:
-                        merged[key_dst] = common.enforce_anti_ai_voice(val, max_sentences=3)
+                        merged[key_dst] = common.enforce_anti_ai_voice(
+                            common.scrub_secrets(val),
+                            max_sentences=3,
+                        )
                     except ValueError:
                         pass
             raw_chk = parsed.get("checklist")
             if isinstance(raw_chk, list):
                 cleaned_chk = [
-                    str(item).strip()
+                    common.scrub_secrets(str(item)).strip()
                     for item in raw_chk
-                    if isinstance(item, str) and str(item).strip()
+                    if isinstance(item, str) and common.scrub_secrets(str(item)).strip()
                 ]
                 if len(cleaned_chk) >= 2:
                     merged["checklist"] = cleaned_chk[:6]
             return merged
 
-    if "## " in raw_llm:
+    if "## " in scrubbed_raw:
         sections: dict[str, list[str]] = {}
         current: str | None = None
-        for line in raw_llm.splitlines():
+        for line in scrubbed_raw.splitlines():
             if line.startswith("## "):
                 current = line[3:].strip().lower()
                 sections[current] = []
@@ -385,7 +389,10 @@ def _merge_llm_adr_sections(
             if not body_txt:
                 continue
             try:
-                sanitized = common.enforce_anti_ai_voice(body_txt, max_sentences=3)
+                sanitized = common.enforce_anti_ai_voice(
+                    common.scrub_secrets(body_txt),
+                    max_sentences=3,
+                )
             except ValueError:
                 continue
             if "context" in sec_name:
@@ -399,7 +406,7 @@ def _merge_llm_adr_sections(
         return merged
 
     try:
-        lead = common.enforce_anti_ai_voice(raw_llm, max_sentences=3)
+        lead = common.enforce_anti_ai_voice(scrubbed_raw, max_sentences=3)
         merged["context"] = lead
     except ValueError:
         pass
@@ -421,6 +428,9 @@ def compile_handoff_artifacts(
     merged_date: str,
     created_at_iso: str,
     offline: bool,
+    diff_text: str = "",
+    workspace_dir: Path | None = None,
+    require_bwrap: bool = False,
 ) -> CompiledHandoff:
     adr_id = f"ADR-{adr_num:04d}"
     dv_id = f"DV-{adr_num:04d}"
@@ -496,6 +506,8 @@ def compile_handoff_artifacts(
             "context, decision_and_rationale, rejected_alternatives, corner_cases, and checklist (array of 3-5 "
             "concrete verification items). Use zero filler praise, zero hedging, and 1 to 3 sentences per section."
         )
+        diff_excerpt = diff_text[:12000].strip()
+        diff_block = f"Diff excerpt:\n{diff_excerpt}\n" if diff_excerpt else ""
         user_prompt = (
             f"Project: {config.project_name} ({config.target_milestone})\n"
             f"Subsystem: {subsystem}\n"
@@ -507,12 +519,15 @@ def compile_handoff_artifacts(
             f"Parameters: {', '.join(diff_analysis.parameters)}\n"
             f"Signals: {', '.join(diff_analysis.signals[:12])}\n"
             f"PR Body & Socratic Q&A:\n{combined_text}\n"
+            f"{diff_block}"
         )
-        llm_resp = common.generate_with_gemini(
+        llm_resp = common.generate_llm_text(
             config,
             system_instruction,
             user_prompt,
             offline=False,
+            workspace_dir=workspace_dir,
+            require_bwrap=require_bwrap,
         )
         sections = _merge_llm_adr_sections(llm_resp, sections)
 
@@ -1429,18 +1444,26 @@ def _run_two_key_mode(
         or ""
     ).strip()
 
-    adrs_dir = (
-        Path(args.adrs_dir)
-        if args.adrs_dir
-        else (Path(args.out_adr_dir) if args.out_adr_dir else (repo_root / config.paths.adrs))
-    )
-    dv_dirs: list[Path] = []
-    if args.dv_dir:
-        dv_dirs.append(Path(args.dv_dir))
-    if args.out_dv_dir:
-        dv_dirs.append(Path(args.out_dv_dir))
-    dv_dirs.append(adrs_dir.parent / "dv")
-    dv_dirs.append(repo_root / ".titan" / "dv")
+    try:
+        adrs_dir = (
+            Path(args.adrs_dir)
+            if args.adrs_dir
+            else (
+                Path(args.out_adr_dir)
+                if args.out_adr_dir
+                else common.resolve_confined_repo_path(repo_root, config.paths.adrs)
+            )
+        )
+        dv_dirs: list[Path] = []
+        if args.dv_dir:
+            dv_dirs.append(Path(args.dv_dir))
+        if args.out_dv_dir:
+            dv_dirs.append(Path(args.out_dv_dir))
+        dv_dirs.append(adrs_dir.parent / "dv")
+        dv_dirs.append(common.resolve_confined_repo_path(repo_root, ".titan/dv"))
+    except ValueError as exc:
+        print(f"ERROR [CONFIG]: {exc}", file=sys.stderr)
+        return 2
 
     embedded_issues = pr_bundle.get("linked_issues") or pr_bundle.get("issues") or []
     if not isinstance(embedded_issues, list):
@@ -1658,13 +1681,21 @@ def _run_compile_mode(
         print("SKIP [NON-RTL-PR]: PR modifies zero RTL files and carries no architectural marker.")
         return 0
 
-    out_adr_dir = Path(args.out_adr_dir) if args.out_adr_dir else (repo_root / config.paths.adrs)
-    if args.out_dv_dir:
-        out_dv_dir = Path(args.out_dv_dir)
-    elif args.out_adr_dir:
-        out_dv_dir = out_adr_dir.parent / "dv"
-    else:
-        out_dv_dir = repo_root / ".titan" / "dv"
+    try:
+        out_adr_dir = (
+            Path(args.out_adr_dir)
+            if args.out_adr_dir
+            else common.resolve_confined_repo_path(repo_root, config.paths.adrs)
+        )
+        if args.out_dv_dir:
+            out_dv_dir = Path(args.out_dv_dir)
+        elif args.out_adr_dir:
+            out_dv_dir = out_adr_dir.parent / "dv"
+        else:
+            out_dv_dir = common.resolve_confined_repo_path(repo_root, ".titan/dv")
+    except ValueError as exc:
+        print(f"ERROR [CONFIG]: {exc}", file=sys.stderr)
+        return 2
 
     body_and_replies = "\n".join([pr_body, *(c.body for c in human_comments)])
     subsystem = infer_subsystem(
@@ -1719,6 +1750,9 @@ def _run_compile_mode(
         merged_date=merged_date,
         created_at_iso=created_at_iso,
         offline=offline,
+        diff_text=diff_text,
+        workspace_dir=repo_root,
+        require_bwrap=False,
     )
 
     adr_out_path = (

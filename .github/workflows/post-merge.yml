@@ -48,6 +48,11 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          if python3 -c 'import sys; sys.path.insert(0, ".titan/scripts"); import common; cfg = common.load_config(".titan/config.json"); raise SystemExit(0 if (cfg.llm.provider == "agy" and not common.is_agy_available()) else 1)'; then
+            echo "Deferring post-merge ADR and DV compilation to external agy reviewer daemon (llm.provider=agy, agy not installed on runner)."
+            exit 0
+          fi
+
           gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
             -H "Accept: application/vnd.github.v3.diff" > /tmp/merged_pr.diff
 

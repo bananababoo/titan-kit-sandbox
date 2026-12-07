@@ -512,7 +512,7 @@ def resolve_adrs_dir(
         fix_adrs = Path(fixtures_dir_arg).resolve() / "adrs"
         if fix_adrs.is_dir():
             return fix_adrs
-    return (repo_root / config.paths.adrs).resolve()
+    return common.resolve_confined_repo_path(repo_root, config.paths.adrs)
 
 
 def load_adrs(adrs_dir: Path, config: common.TitanConfig) -> list[ParsedADR]:
@@ -880,7 +880,7 @@ def load_repo_state(
                         if parsed_i.dv_id:
                             seen_dv_ids.add(parsed_i.dv_id)
 
-    local_dv_dir = repo_root / ".titan" / "dv"
+    local_dv_dir = common.resolve_confined_repo_path(repo_root, ".titan/dv")
     if local_dv_dir.is_dir():
         for dv_json in sorted(local_dv_dir.glob("DV-*.json")):
             try:
@@ -967,16 +967,179 @@ def _strip_wikilink_syntax(text: str) -> str:
     return cleaned.replace("`", "")
 
 
+_JSON_QA_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _sanitize_and_validate_qa_list(
+    raw_items: Any,
+    adr_id: str,
+) -> list[dict[str, Any]] | None:
+    if not isinstance(raw_items, list) or not (3 <= len(raw_items) <= 5):
+        return None
+
+    validated: list[dict[str, Any]] = []
+    seen_questions: set[str] = set()
+    for idx, raw_item in enumerate(raw_items, start=1):
+        if not isinstance(raw_item, dict):
+            return None
+        if "source_adr" in raw_item and raw_item["source_adr"] is not None:
+            if str(raw_item["source_adr"]).strip().upper() != adr_id.upper():
+                return None
+
+        raw_q = raw_item.get("question")
+        raw_fu = raw_item.get("follow_up_prompt")
+        raw_ref = raw_item.get("reference_answer")
+        if (
+            not isinstance(raw_q, str)
+            or not raw_q.strip()
+            or not isinstance(raw_fu, str)
+            or not raw_fu.strip()
+            or not isinstance(raw_ref, str)
+            or not raw_ref.strip()
+        ):
+            return None
+
+        try:
+            q_txt = common.enforce_anti_ai_voice(common.scrub_secrets(raw_q), max_sentences=3)
+            fu_txt = common.enforce_anti_ai_voice(common.scrub_secrets(raw_fu), max_sentences=3)
+            ref_txt = common.enforce_anti_ai_voice(common.scrub_secrets(raw_ref), max_sentences=3)
+        except ValueError:
+            return None
+
+        if _has_anti_ai_violation(q_txt, max_sentences=3) is not None:
+            return None
+        if _has_anti_ai_violation(fu_txt, max_sentences=3) is not None:
+            return None
+
+        q_norm = q_txt.lower()
+        if q_norm in seen_questions:
+            return None
+        seen_questions.add(q_norm)
+
+        raw_concepts = raw_item.get("expected_concepts")
+        if not isinstance(raw_concepts, list):
+            return None
+        concepts = [
+            common.scrub_secrets(str(c)).strip()
+            for c in raw_concepts
+            if isinstance(c, str) and common.scrub_secrets(str(c)).strip()
+        ]
+        if not concepts:
+            return None
+
+        raw_id = raw_item.get("id")
+        item_id = (
+            common.scrub_secrets(raw_id).strip()
+            if isinstance(raw_id, str) and common.scrub_secrets(raw_id).strip()
+            else f"{adr_id}-q{idx}"
+        )
+        validated.append(
+            {
+                "id": item_id,
+                "question": q_txt,
+                "expected_concepts": concepts[:6],
+                "follow_up_prompt": fu_txt,
+                "reference_answer": ref_txt,
+                "source_adr": adr_id,
+            }
+        )
+
+    return validated
+
+
+def _parse_llm_qa_payload(raw_llm: str, adr_id: str) -> list[dict[str, Any]] | None:
+    candidate = common.scrub_secrets(raw_llm).strip()
+    if not candidate:
+        return None
+    fence_m = _JSON_QA_FENCE_RE.search(candidate)
+    if fence_m:
+        candidate = fence_m.group(1).strip()
+
+    parsed: Any = None
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        brace_start = candidate.find("{")
+        brace_end = candidate.rfind("}")
+        if brace_start >= 0 and brace_end > brace_start:
+            try:
+                parsed = json.loads(candidate[brace_start : brace_end + 1])
+            except json.JSONDecodeError:
+                parsed = None
+
+    raw_list: Any = None
+    if isinstance(parsed, dict):
+        raw_list = parsed.get("questions") if "questions" in parsed else parsed.get("onboarding_qa")
+    elif isinstance(parsed, list):
+        raw_list = parsed
+
+    return _sanitize_and_validate_qa_list(raw_list, adr_id)
+
+
 def compile_adr_onboarding_qa(
     adr: ParsedADR,
     primary_block: str,
     dv_status: dict[str, Any] | None,
+    config: common.TitanConfig | None = None,
+    *,
+    offline: bool = True,
+    workspace_dir: Path | None = None,
+    require_bwrap: bool = False,
+    qa_cache: dict[str, list[dict[str, Any]]] | None = None,
+    no_llm_qa: bool = False,
 ) -> list[dict[str, Any]]:
+    if qa_cache is not None and adr.adr_id in qa_cache:
+        cached_valid = _sanitize_and_validate_qa_list(qa_cache[adr.adr_id], adr.adr_id)
+        if cached_valid is not None:
+            return cached_valid
+
     block_ref = primary_block or adr.adr_id
     clean_context = _strip_wikilink_syntax(adr.context)
     clean_decision = _strip_wikilink_syntax(adr.decision)
     clean_rejected = _strip_wikilink_syntax(adr.rejected)
     clean_corner = _strip_wikilink_syntax(adr.corner_cases)
+
+    if (
+        not offline
+        and not no_llm_qa
+        and config is not None
+        and config.llm.provider == "agy"
+        and common.is_agy_available()
+    ):
+        dv_label_for_llm = adr.dv_issue or (
+            str(dv_status.get("dv_id")) if isinstance(dv_status, dict) and dv_status.get("dv_id") else adr.adr_id
+        )
+        system_instruction = (
+            "You generate Socratic hardware onboarding Q&A items for an Architecture Decision Record. "
+            "Return strictly a JSON object {\"questions\": [...]} containing 3 to 5 distinct objects, each with "
+            "string fields \"question\", \"follow_up_prompt\", \"reference_answer\" (1 to 3 concise sentences each, "
+            "single paragraph, zero praise, zero hedging, zero bullet lists) and \"expected_concepts\" "
+            "(non-empty array of concrete signal, parameter, or quantitative terms)."
+        )
+        user_prompt = (
+            f"Project: {config.project_name} ({config.target_milestone})\n"
+            f"ADR: {adr.adr_id} - {adr.title}\n"
+            f"Subsystem: {adr.subsystem}\n"
+            f"Primary block: {block_ref}\n"
+            f"RTL Author: {adr.rtl_author or 'unknown'} / DV Packet: {dv_label_for_llm}\n"
+            f"Files: {', '.join(adr.files)}\n"
+            f"Context: {clean_context}\n"
+            f"Decision: {clean_decision}\n"
+            f"Rejected alternatives: {clean_rejected}\n"
+            f"Corner cases: {clean_corner}\n"
+        )
+        raw_llm = common.generate_llm_text(
+            config,
+            system_instruction,
+            user_prompt,
+            offline=False,
+            workspace_dir=workspace_dir,
+            require_bwrap=require_bwrap,
+        )
+        if raw_llm:
+            parsed_llm_qa = _parse_llm_qa_payload(raw_llm, adr.adr_id)
+            if parsed_llm_qa is not None:
+                return parsed_llm_qa
 
     ref_q1 = common.enforce_anti_ai_voice(f"{adr.adr_id} specifies: {clean_decision}", max_sentences=3)
     q1 = {
@@ -1109,6 +1272,11 @@ def build_graph_index(
     state: RepoStateSnapshot,
     *,
     generated_at: str | None = None,
+    offline: bool = True,
+    workspace_dir: Path | None = None,
+    require_bwrap: bool = False,
+    qa_cache: dict[str, list[dict[str, Any]]] | None = None,
+    no_llm_qa: bool = False,
 ) -> dict[str, Any]:
     ts = generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     milestone_id = f"milestone:{common.slugify(config.target_milestone)}"
@@ -1280,6 +1448,26 @@ def build_graph_index(
     adr_primary_block: dict[str, str] = {}
     adr_qa_map: dict[str, list[dict[str, Any]]] = {}
 
+    validated_qa_cache: dict[str, list[dict[str, Any]]] = {}
+    if qa_cache:
+        for adr_entry in adrs:
+            raw_cached_qa = qa_cache.get(adr_entry.adr_id)
+            if raw_cached_qa is not None:
+                valid_cached_qa = _sanitize_and_validate_qa_list(raw_cached_qa, adr_entry.adr_id)
+                if valid_cached_qa is not None:
+                    validated_qa_cache[adr_entry.adr_id] = valid_cached_qa
+
+    llm_allowed_adr_ids: set[str] = set()
+    if (
+        not offline
+        and not no_llm_qa
+        and config.llm.provider == "agy"
+        and common.is_agy_available()
+    ):
+        uncached_adrs = [a for a in adrs if a.adr_id not in validated_qa_cache]
+        newest_uncached = sorted(uncached_adrs, key=lambda a: (a.date_str, a.adr_id))[-3:]
+        llm_allowed_adr_ids = {a.adr_id for a in newest_uncached}
+
     for adr in adrs:
         all_adr_blocks = list(
             dict.fromkeys([*adr_defined_blocks[adr.adr_id], *adr_wiki_blocks[adr.adr_id]])
@@ -1406,6 +1594,12 @@ def build_graph_index(
             adr,
             primary_block=primary_blk,
             dv_status=adr_dv_status[adr.adr_id],
+            config=config,
+            offline=(offline or adr.adr_id not in llm_allowed_adr_ids),
+            workspace_dir=workspace_dir,
+            require_bwrap=require_bwrap,
+            qa_cache=validated_qa_cache if validated_qa_cache else qa_cache,
+            no_llm_qa=no_llm_qa,
         )
 
     # Assemble edges and block nodes (including any unmerged RTL PR blocks without an ADR yet).
@@ -1985,6 +2179,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run deterministically offline without querying live GitHub or Gemini APIs.",
     )
+    parser.add_argument(
+        "--no-llm-qa",
+        action="store_true",
+        help="Skip LLM generation for onboarding Q&A and use deterministic extraction.",
+    )
     return parser
 
 
@@ -2038,7 +2237,19 @@ def main(argv: list[str] | None = None) -> int:
             repo_slug=args.repo,
             offline=offline,
         )
-        graph_dict = build_graph_index(config, adrs, state)
+        out_path = (
+            Path(args.out).resolve()
+            if args.out
+            else common.resolve_confined_repo_path(repo_root, config.paths.graph_out)
+        )
+        graph_dict = build_graph_index(
+            config,
+            adrs,
+            state,
+            offline=offline,
+            workspace_dir=repo_root,
+            no_llm_qa=bool(args.no_llm_qa),
+        )
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR [INPUT]: {exc}", file=sys.stderr)
         return 2
@@ -2052,7 +2263,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR [SCHEMA]: {err}", file=sys.stderr)
         return 1
 
-    out_path = Path(args.out).resolve() if args.out else (repo_root / config.paths.graph_out).resolve()
     serialized = json.dumps(graph_dict, indent=2, ensure_ascii=False) + "\n"
 
     if args.dry_run and args.out is None:
